@@ -1,54 +1,109 @@
 //! Sampler task: reads the sensor, filters, converts to a tank level, runs the
 //! state machine and publishes `LevelSnapshot`s.
 //!
-//! With the `sim-sensor` feature (default until the A02YYUW arrives) the raw
-//! frames come from a simulator that still goes through the real parser.
+//! The real sensor is a PWM trigger/echo ultrasonic module; the protocol and
+//! what is still unverified about it live in `tank_core::level::pwm_echo`.
+//! With the `sim-sensor` feature (default) the echo captures come from a
+//! simulator and go through the same decoder.
 
 use embassy_time::{Duration, Instant, Timer};
 use log::{debug, info, warn};
-use tank_core::level::a02yyuw::{FrameError, Parser};
 use tank_core::level::filter::Median;
+use tank_core::level::pwm_echo::{self, EchoCapture, PulseError};
 use tank_core::level::{Event, StateMachine};
 
 use crate::app::state::{CONFIG, EVENTS, LEVEL, LevelSnapshot, uptime_s};
 
-/// How long to listen for frames per sample before declaring a timeout.
-const BURST_WINDOW: Duration = Duration::from_millis(1200);
-/// Frames to collect per sample (sensor emits ~3-10 per second).
-const BURST_FRAMES: usize = 5;
+/// Trigger/echo cycles per sample; their median is the sample.
+const BURST_CYCLES: usize = 5;
 
-/// A source of raw sensor bytes.
-pub trait ByteSource {
-    /// Read some bytes into `buf`, returning how many. May return 0 on timeout.
-    async fn read(&mut self, buf: &mut [u8], timeout: Duration) -> usize;
+/// One trigger/echo cycle of a distance sensor.
+pub trait EchoSource {
+    /// Trigger one measurement and capture the echo pulse timing.
+    async fn capture(&mut self) -> EchoCapture;
 }
 
 // ---------------------------------------------------------------------------
-// Real sensor on UART1
+// Real PWM module: trigger output + echo input
 // ---------------------------------------------------------------------------
 
 #[cfg_attr(feature = "sim-sensor", allow(dead_code))]
-pub struct UartSource {
-    rx: esp_hal::uart::UartRx<'static, esp_hal::Async>,
+pub struct PwmEchoSource {
+    trigger: esp_hal::gpio::Output<'static>,
+    echo: esp_hal::gpio::Input<'static>,
 }
 
 #[cfg_attr(feature = "sim-sensor", allow(dead_code))]
-impl UartSource {
-    pub fn new(rx: esp_hal::uart::UartRx<'static, esp_hal::Async>) -> Self {
-        Self { rx }
+impl PwmEchoSource {
+    /// `trigger` must already sit at the idle level (`pwm_echo::TRIGGER_IDLE_HIGH`).
+    pub fn new(trigger: esp_hal::gpio::Output<'static>, echo: esp_hal::gpio::Input<'static>) -> Self {
+        Self { trigger, echo }
     }
 }
 
-impl ByteSource for UartSource {
-    async fn read(&mut self, buf: &mut [u8], timeout: Duration) -> usize {
-        match embassy_time::with_timeout(timeout, self.rx.read_async(buf)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => {
-                debug!("uart rx error: {e:?}");
-                0
-            }
-            Err(_) => 0,
+/// Drive the trigger to its idle level (`active == false`) or the opposite.
+fn set_trigger(pin: &mut esp_hal::gpio::Output<'static>, active: bool) {
+    if active != pwm_echo::TRIGGER_IDLE_HIGH {
+        pin.set_high();
+    } else {
+        pin.set_low();
+    }
+}
+
+impl EchoSource for PwmEchoSource {
+    async fn capture(&mut self) -> EchoCapture {
+        use embassy_futures::join::join;
+        use esp_hal::time::Instant as HwInstant;
+
+        let Self { trigger, echo } = self;
+        let mut cap = EchoCapture {
+            high_before_trigger: echo.is_high(),
+            ..Default::default()
+        };
+        if cap.high_before_trigger {
+            return cap;
         }
+
+        // Pulse the trigger. The module starts on the falling edge: with an
+        // idle-high trigger that is the start of the pulse, otherwise its end.
+        // `join` polls the echo wait first, so the rising-edge listener is
+        // armed before the trigger moves and a fast echo cannot be missed.
+        // Timestamps come from the 1 MHz system timer; the edge-to-wake latency
+        // is similar on both edges and mostly cancels out of the width.
+        let mut t0 = HwInstant::now();
+        let (rose, ()) = join(
+            embassy_time::with_timeout(
+                Duration::from_micros(pwm_echo::ECHO_START_TIMEOUT_US as u64),
+                echo.wait_for_rising_edge(),
+            ),
+            async {
+                if pwm_echo::TRIGGER_IDLE_HIGH {
+                    t0 = HwInstant::now();
+                }
+                set_trigger(trigger, true);
+                Timer::after(Duration::from_micros(pwm_echo::TRIGGER_PULSE_US as u64)).await;
+                if !pwm_echo::TRIGGER_IDLE_HIGH {
+                    t0 = HwInstant::now();
+                }
+                set_trigger(trigger, false);
+            },
+        )
+        .await;
+        if rose.is_err() {
+            return cap;
+        }
+        cap.rise_us = Some((HwInstant::now() - t0).as_micros());
+
+        // Level wait (not edge) so a pulse that already ended is still seen.
+        let fell = embassy_time::with_timeout(
+            Duration::from_micros(pwm_echo::ECHO_PULSE_TIMEOUT_US as u64),
+            echo.wait_for_low(),
+        )
+        .await;
+        if fell.is_ok() {
+            cap.fall_us = Some((HwInstant::now() - t0).as_micros());
+        }
+        cap
     }
 }
 
@@ -57,19 +112,20 @@ impl ByteSource for UartSource {
 // ---------------------------------------------------------------------------
 
 /// Simulates a slowly draining tank with sensor noise, an occasional wild
-/// echo, and a refill when nearly empty. Emits real A02YYUW frames.
+/// echo or "no target" pulse, and a refill when nearly empty. Produces echo
+/// timings that go through the real decoder.
+#[cfg_attr(not(feature = "sim-sensor"), allow(dead_code))]
 pub struct SimSource {
     percent: f32,
     rng: u32,
-    pending: heapless::Vec<u8, 32>,
 }
 
+#[cfg_attr(not(feature = "sim-sensor"), allow(dead_code))]
 impl SimSource {
     pub fn new(seed: u32) -> Self {
         Self {
             percent: 82.0,
             rng: seed | 1,
-            pending: heapless::Vec::new(),
         }
     }
 
@@ -91,8 +147,8 @@ impl SimSource {
                 Err(_) => (650, 50),
             }
         };
-        // Drain ~0.6 %/min at 1 sample per 10 s → 0.1 %/sample; make it visible: 0.5 %/sample.
-        self.percent -= 0.5;
+        // 0.5 % per sample (a sample is BURST_CYCLES captures), so the drain is visible.
+        self.percent -= 0.5 / BURST_CYCLES as f32;
         if self.percent < 6.0 {
             info!("sim: refilling tank");
             self.percent = 95.0;
@@ -108,26 +164,16 @@ impl SimSource {
     }
 }
 
-impl ByteSource for SimSource {
-    async fn read(&mut self, buf: &mut [u8], _timeout: Duration) -> usize {
-        if self.pending.is_empty() {
-            // Emit a burst: one frame every ~120 ms like the real sensor.
-            Timer::after(Duration::from_millis(120)).await;
-            let mm = self.step();
-            let frame = tank_core::level::a02yyuw::encode(mm);
-            // Occasionally corrupt a byte to exercise the checksum path.
-            let mut frame = frame;
-            if self.next_rand().is_multiple_of(41) {
-                frame[1] ^= 0x10;
-            }
-            let _ = self.pending.extend_from_slice(&frame);
-        }
-        let n = buf.len().min(self.pending.len());
-        buf[..n].copy_from_slice(&self.pending[..n]);
-        // Drain consumed bytes.
-        let rest: heapless::Vec<u8, 32> = heapless::Vec::from_slice(&self.pending[n..]).unwrap();
-        self.pending = rest;
-        n
+impl EchoSource for SimSource {
+    async fn capture(&mut self) -> EchoCapture {
+        let mm = self.step();
+        let width: u64 = if self.next_rand().is_multiple_of(41) {
+            35_000 // the module's "no target" pulse
+        } else {
+            pwm_echo::mm_to_pulse_us(mm) as u64
+        };
+        Timer::after(Duration::from_micros(500 + width)).await;
+        EchoCapture::pulse(500, width)
     }
 }
 
@@ -135,45 +181,33 @@ impl ByteSource for SimSource {
 // Sampler
 // ---------------------------------------------------------------------------
 
-/// Collect a short burst of frames and return their median distance.
-async fn read_burst<S: ByteSource>(src: &mut S, parser: &mut Parser) -> Result<u16, SampleError> {
-    let deadline = Instant::now() + BURST_WINDOW;
-    let mut burst = Median::<BURST_FRAMES>::new();
-    let mut last_err: Option<FrameError> = None;
-    let mut buf = [0u8; 16];
+/// Run a short burst of trigger/echo cycles and return their median distance,
+/// or the last cycle error if none gave a distance.
+async fn read_burst<S: EchoSource>(src: &mut S) -> Result<u16, PulseError> {
+    let mut burst = Median::<BURST_CYCLES>::new();
+    let mut last_err = PulseError::NoEcho;
 
-    while Instant::now() < deadline && burst.len() < BURST_FRAMES {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let n = src.read(&mut buf, remaining).await;
-        if n == 0 {
-            continue;
+    for i in 0..BURST_CYCLES {
+        if i > 0 {
+            Timer::after(Duration::from_millis(pwm_echo::TRIGGER_PERIOD_MS as u64)).await;
         }
-        parser.push_slice(&buf[..n], |r| match r {
+        let cap = src.capture().await;
+        match pwm_echo::interpret(&cap) {
             Ok(mm) => {
                 burst.push(mm);
             }
-            Err(e) => last_err = Some(e),
-        });
+            Err(e) => {
+                debug!("echo cycle {i}: {e:?} ({cap:?})");
+                last_err = e;
+            }
+        }
     }
 
-    match burst.median() {
-        Some(mm) => Ok(mm),
-        None => Err(match last_err {
-            Some(e) => SampleError::Frame(e),
-            None => SampleError::Timeout,
-        }),
-    }
+    burst.median().ok_or(last_err)
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum SampleError {
-    Timeout,
-    Frame(#[allow(dead_code)] FrameError),
-}
-
-async fn run<S: ByteSource>(mut src: S) -> ! {
+async fn run<S: EchoSource>(mut src: S) -> ! {
     let publish = LEVEL.sender();
-    let mut parser = Parser::new();
     let mut smooth = Median::<5>::new();
     let mut sm = StateMachine::new();
     let mut sample_no: u32 = 0;
@@ -194,7 +228,7 @@ async fn run<S: ByteSource>(mut src: S) -> ! {
         sample_no = sample_no.wrapping_add(1);
         let mut event: Option<Event> = None;
 
-        match read_burst(&mut src, &mut parser).await {
+        match read_burst(&mut src).await {
             Ok(raw_mm) => {
                 let mm = smooth.push(raw_mm).unwrap_or(raw_mm);
                 let level = tank.level(mm);
@@ -258,7 +292,24 @@ pub async fn level_task(seed: u32) -> ! {
 
 #[cfg(not(feature = "sim-sensor"))]
 #[embassy_executor::task]
-pub async fn level_task(rx: esp_hal::uart::UartRx<'static, esp_hal::Async>) -> ! {
-    info!("sampler: using A02YYUW on UART1");
-    run(UartSource::new(rx)).await
+pub async fn level_task(
+    trigger: esp_hal::gpio::Output<'static>,
+    echo: esp_hal::gpio::Input<'static>,
+) -> ! {
+    info!(
+        "sampler: PWM ultrasonic module, trigger GPIO{} (idle {}, {} us pulse), echo GPIO{}, {} us/cm",
+        crate::app::level_task::TRIGGER_GPIO,
+        if pwm_echo::TRIGGER_IDLE_HIGH { "high" } else { "low" },
+        pwm_echo::TRIGGER_PULSE_US,
+        crate::app::level_task::ECHO_GPIO,
+        pwm_echo::US_PER_CM
+    );
+    run(PwmEchoSource::new(trigger, echo)).await
 }
+
+/// GPIO numbers used for the module, for logs and docs (the pins themselves
+/// are taken in `main.rs`; keep the two in step).
+#[cfg_attr(feature = "sim-sensor", allow(dead_code))]
+pub const TRIGGER_GPIO: u8 = 3;
+#[cfg_attr(feature = "sim-sensor", allow(dead_code))]
+pub const ECHO_GPIO: u8 = 2;

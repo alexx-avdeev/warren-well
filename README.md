@@ -1,7 +1,8 @@
 # Rabbit water tank level monitor (ESP32-C6, bare-metal Rust)
 
-Measures the water level in a square drinker tank with a DFRobot **A02YYUW**
-ultrasonic sensor, exposes it over **BLE** and a **local web UI**, and reports
+Measures the water level in a square drinker tank with a **PWM trigger/echo
+ultrasonic module** (GODIYMODULES PWM-DC5VULT-001; protocol partly unverified,
+see [Sensor](#sensor-pwm-trigger--echo-module)), exposes it over **BLE** and a **local web UI**, and reports
 to a Ruby on Rails farm-management app over plain HTTP on the LAN.
 
 `no_std` / `no_main`: esp-hal + Embassy, no ESP-IDF C code. Design and
@@ -11,12 +12,12 @@ decisions: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md); server protocol:
 ## Layout
 
 ```
-crates/tank-core/   hardware-independent logic (frame parser, median filter,
+crates/tank-core/   hardware-independent logic (echo-pulse decoder, median filter,
                     tank maths, level state machine, config + report types);
                     unit-tested on the host
 src/main.rs         firmware entry: init, task wiring
 src/app/            hardware tasks: storage, wifi, ble, web (+ index.html),
-                    level sampler (real UART or simulator), reporter, control
+                    level sampler (PWM module on GPIO or simulator), reporter, control
 tools/              BLE test scripts, test-hotspot configs
 docs/               architecture proposal
 ```
@@ -25,7 +26,7 @@ docs/               architecture proposal
 
 | Area | State |
 |---|---|
-| Level pipeline | parser, filter, tank maths, state machine done; **simulated sensor** until the A02YYUW arrives (`sim-sensor` feature, on by default) |
+| Level pipeline | echo decoder, filter, tank maths, state machine done; **simulated sensor** by default (`sim-sensor`). PWM-module driver builds with `--no-default-features` but is **not yet tested on hardware** |
 | Config in flash | done (`nvs` partition, postcard via sequential-storage) |
 | WiFi station | done; reconnects, scans while unprovisioned |
 | BLE provisioning | done, tested end to end (see service table below); no pairing/PIN yet |
@@ -72,7 +73,7 @@ Toolchain: rustup stable (≥1.95), target `riscv32imac-unknown-none-elf`,
 
 ```sh
 cargo build --release                      # simulated sensor
-cargo build --release --no-default-features  # real A02YYUW on GPIO4
+cargo build --release --no-default-features  # real PWM module: trigger GPIO3, echo GPIO2
 cargo run --release                        # flash + monitor (espflash)
 cargo test -p tank-core --target x86_64-unknown-linux-gnu \
   --config 'unstable.build-std=["std","panic_abort"]'   # host unit tests
@@ -88,17 +89,54 @@ non-interactive capture: `stty -F /dev/ttyACM0 115200 raw -echo; timeout 30 cat 
 
 | Feature | Default | Effect |
 |---|---|---|
-| `sim-sensor` | on | simulated draining tank fed through the real frame parser |
+| `sim-sensor` | on | simulated draining tank; its echo pulse timings go through the real decoder. Off = drive the PWM module |
 | `ble-only` | off | diagnostic: no WiFi/web at all |
 
-## Wiring (A02YYUW)
+## Sensor: PWM trigger / echo module
 
-| Sensor | ESP32-C6 |
-|---|---|
-| VCC | 3V3 |
-| GND | GND |
-| TX | GPIO4 (UART1 RX) |
-| RX | 3V3 (processed-value mode) |
+The sensor actually fitted is a GODIYMODULES "PWM DC5V Ultrasonic ranging
+Sensor" (part PWM-DC5VULT-001). Its listing gives only: 5 V input, ≤15 mA,
+blind zone 0–3 cm, range 3–420 cm, PWM output, four wires. There is no
+datasheet, pin table or wire-colour map for it. The firmware follows the
+closest documented relatives (DYP-ME007YY V2.0 PWM variant and DYP A02YYMW);
+**none of this has been measured on the real unit yet**:
+
+| Item | What the firmware does | Source / confidence |
+|---|---|---|
+| Trigger | idle high, 100 µs low pulse; the falling edge starts a measurement | both reference sheets trigger on a falling edge; idle level differs between them, unverified here |
+| Trigger period | 100 ms between cycles, 5 cycles per sample, median taken | sheets ask for ≥60 / ≥70 ms |
+| Echo | one high pulse; width timed from the GPIO edges with the 1 MHz system timer | reference sheets |
+| Conversion | mm = width µs × 10 / 58, rounded | DYP (A02YYMW says /57.5, <1 % apart); no temperature compensation |
+| Valid range | 30–4200 mm; below = `BlindZone`, above = `OutOfRange` | listing |
+| No target | pulse ≥ 30 ms → `NoTarget` (sheets: fixed ≈35 ms pulse) | reference sheets |
+| Timeouts | echo must rise within 100 ms of the trigger (`NoEcho`) and fall within 60 ms (`PulseTimeout`); echo already high before triggering → `EchoStuckHigh` | firmware choice |
+
+All of these constants live in `crates/tank-core/src/level/pwm_echo.rs`. A
+sample with no valid cycle publishes "no valid reading" and feeds the
+state machine's sensor-fault path, exactly like the old UART path did.
+
+The output mode of these modules is fixed at the factory (UART / PWM /
+switch variants), so do not expect it to talk UART.
+
+### Wiring (signal roles, not colours)
+
+| Module signal | ESP32-C6 | Note |
+|---|---|---|
+| VCC | 3V3 | out of spec (listing says 5 V); 3V3 operation is **untested** |
+| GND | GND | |
+| trigger input (labelled "RX" on the DYP family) | **GPIO3** (output) | must be driven by the GPIO; tied to 3V3 it can never give the falling edge |
+| echo output (labelled "TX" on the DYP family) | **GPIO2** (input, internal pull-down) | |
+
+Wire colours for this part are not documented anywhere we have found. Do
+**not** assume the A02YYUW colour map; identify trigger and echo from the
+connector/PCB labels or with a meter/scope before connecting them. GPIO2 and
+GPIO3 were chosen because they are not strapping pins (GPIO4, GPIO5, GPIO8,
+GPIO9, GPIO15 are) and not the USB pins (GPIO12/13); GPIO1 and GPIO6/7/10 are
+kept for the battery divider, I2C and 1-Wire (see the architecture doc §7).
+
+ESP32-C6 GPIOs are 3.3 V only and **not 5 V tolerant**. If the module is ever
+moved to a 5 V supply, its echo output must go through a level shifter (or
+divider) before it reaches GPIO2.
 
 BOOT button (GPIO9): press to open the BLE window.
 
