@@ -314,12 +314,15 @@ already covers the "no WiFi yet" case.
 |---|---|---|
 | VCC | 3V3 | out of spec (listing: 5 V), untested; see §1 |
 | GND | GND | |
-| trigger input | GPIO3 (output, idles high) | must be a GPIO, not tied to 3V3 |
-| echo output | GPIO2 (input, pull-down) | level-shift first if the module ever runs on 5 V |
+| trigger input | GPIO5 (output, idles high) | must be a GPIO, not tied to 3V3 |
+| echo output | GPIO4 (input, pull-down) | level-shift first if the module ever runs on 5 V |
 
 Signal roles only: wire colours for this part are undocumented, so identify
-trigger and echo from labels or with a meter. GPIO2/3 avoid the strapping
-pins (4, 5, 8, 9, 15) and USB pins (12, 13).
+trigger and echo from labels or with a meter. GPIO4 and GPIO5 are ESP32-C6
+strapping pins (MTMS / MTDI, JTAG source select). That only matters when the
+JTAG-select eFuse is set, which it is not by default, so they are usable as
+ordinary GPIOs here; if that eFuse is ever burned, move the sensor. Still
+avoid strapping pins 8, 9 (BOOT button), 15 and the USB pins 12, 13.
 
 | Other | ESP32-C6 devkit | Note |
 |---|---|---|

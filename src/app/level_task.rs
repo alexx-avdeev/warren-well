@@ -310,6 +310,6 @@ pub async fn level_task(
 /// GPIO numbers used for the module, for logs and docs (the pins themselves
 /// are taken in `main.rs`; keep the two in step).
 #[cfg_attr(feature = "sim-sensor", allow(dead_code))]
-pub const TRIGGER_GPIO: u8 = 3;
+pub const TRIGGER_GPIO: u8 = 5;
 #[cfg_attr(feature = "sim-sensor", allow(dead_code))]
-pub const ECHO_GPIO: u8 = 2;
+pub const ECHO_GPIO: u8 = 4;

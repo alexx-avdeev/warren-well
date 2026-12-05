@@ -73,7 +73,7 @@ Toolchain: rustup stable (≥1.95), target `riscv32imac-unknown-none-elf`,
 
 ```sh
 cargo build --release                      # simulated sensor
-cargo build --release --no-default-features  # real PWM module: trigger GPIO3, echo GPIO2
+cargo build --release --no-default-features  # real PWM module: trigger GPIO5, echo GPIO4
 cargo run --release                        # flash + monitor (espflash)
 cargo test -p tank-core --target x86_64-unknown-linux-gnu \
   --config 'unstable.build-std=["std","panic_abort"]'   # host unit tests
@@ -124,19 +124,20 @@ switch variants), so do not expect it to talk UART.
 |---|---|---|
 | VCC | 3V3 | out of spec (listing says 5 V); 3V3 operation is **untested** |
 | GND | GND | |
-| trigger input (labelled "RX" on the DYP family) | **GPIO3** (output) | must be driven by the GPIO; tied to 3V3 it can never give the falling edge |
-| echo output (labelled "TX" on the DYP family) | **GPIO2** (input, internal pull-down) | |
+| trigger input (labelled "RX" on the DYP family) | **GPIO5** (output, idles high) | must be driven by the GPIO; tied to 3V3 it can never give the falling edge |
+| echo output (labelled "TX" on the DYP family) | **GPIO4** (input, internal pull-down) | |
 
 Wire colours for this part are not documented anywhere we have found. Do
 **not** assume the A02YYUW colour map; identify trigger and echo from the
-connector/PCB labels or with a meter/scope before connecting them. GPIO2 and
-GPIO3 were chosen because they are not strapping pins (GPIO4, GPIO5, GPIO8,
-GPIO9, GPIO15 are) and not the USB pins (GPIO12/13); GPIO1 and GPIO6/7/10 are
-kept for the battery divider, I2C and 1-Wire (see the architecture doc §7).
+connector/PCB labels or with a meter/scope before connecting them. The echo
+stays on GPIO4, which the old UART firmware used for the sensor's output,
+and the trigger takes GPIO5 next to it. Both are ESP32-C6 strapping pins
+(MTMS / MTDI, JTAG source select); that only matters when the JTAG-select
+eFuse is set, which it is not by default (see the architecture doc §7).
 
 ESP32-C6 GPIOs are 3.3 V only and **not 5 V tolerant**. If the module is ever
 moved to a 5 V supply, its echo output must go through a level shifter (or
-divider) before it reaches GPIO2.
+divider) before it reaches GPIO4.
 
 BOOT button (GPIO9): press to open the BLE window.
 
