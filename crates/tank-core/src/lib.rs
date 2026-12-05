@@ -10,6 +10,7 @@ pub mod config;
 pub mod level;
 pub mod mdns;
 pub mod ota;
+pub mod partition;
 pub mod payload;
 
 // The firmware version comes from the firmware crate's Cargo.toml

@@ -54,7 +54,8 @@ async fn main(spawner: Spawner) -> ! {
     // --- OTA boot check: before any radio, sensor or task ---------------------
     // Counts trial boots of a new image and persists that first, so an image
     // that crashes later in init is still rolled back (docs/OTA.md §5).
-    let mut store = app::storage::ConfigStore::new(peripherals.FLASH);
+    app::flash::init(peripherals.FLASH);
+    let mut store = app::storage::ConfigStore::new();
     let boot = app::ota::boot_check(store.load_ota().await);
     if boot.save {
         store.save_ota(&boot.rec).await;

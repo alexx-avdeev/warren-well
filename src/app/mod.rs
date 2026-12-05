@@ -3,6 +3,7 @@
 
 pub mod ble;
 pub mod control;
+pub mod flash;
 pub mod level_task;
 pub mod mdns;
 pub mod ota;

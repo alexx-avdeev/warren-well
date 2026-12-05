@@ -10,8 +10,6 @@
 use core::ops::Range;
 
 use embassy_embedded_hal::adapter::BlockingAsync;
-use esp_hal::peripherals::FLASH;
-use esp_storage::FlashStorage;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex as Raw;
 use embassy_sync::mutex::Mutex;
 use log::{info, warn};
@@ -27,7 +25,7 @@ const KEY_OTA: u8 = 2;
 /// The store, shared by the control task (config) and the OTA code (record).
 pub static STORE: Mutex<Raw, Option<ConfigStore>> = Mutex::new(None);
 
-type Flash = BlockingAsync<FlashStorage<'static>>;
+type Flash = BlockingAsync<crate::app::flash::SharedFlash>;
 type NoCache = Cache<Uncached, Uncached, Uncached, u8>;
 
 /// Newtype so we can implement the storage `Value` trait (postcard encoding)
@@ -80,8 +78,9 @@ pub struct ConfigStore {
 }
 
 impl ConfigStore {
-    pub fn new(flash: FLASH<'static>) -> Self {
-        let storage = BlockingAsync::new(FlashStorage::new(flash));
+    /// Needs [`crate::app::flash::init`] first.
+    pub fn new() -> Self {
+        let storage = BlockingAsync::new(crate::app::flash::SharedFlash);
         Self {
             map: MapStorage::new(storage, MapConfig::new(NVS_RANGE), Cache::new_uncached()),
             buf: [0; 768],

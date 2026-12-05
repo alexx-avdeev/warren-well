@@ -21,20 +21,18 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex as Raw;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
-use esp_bootloader_esp_idf::ota::{Ota, OtaImageState};
-use esp_bootloader_esp_idf::partitions::{
-    self, AppPartitionSubType, DataPartitionSubType, PARTITION_TABLE_MAX_LEN, PartitionType,
-};
-use esp_hal::peripherals::FLASH;
-use esp_storage::FlashStorage;
+use esp_bootloader_esp_idf::partitions;
+use esp_storage::FlashStorageError;
 use heapless::String;
 use log::{error, info, warn};
 use sha2::Digest;
+use tank_core::partition::{self as part, OtaData, OtaEntry, OtaLayout, State as PartState, TableError};
 use tank_core::ota::{
     self as core_ota, BootAction, BootInput, ErrKind, Gate, HEADER_LEN, Hasher, Header, ImgState, Info, OtaRecord,
     OtaReport, Session, Source, Status, Verdict,
 };
 
+use crate::app::flash::with_flash;
 use crate::app::state::{DEVICE_ID, LEVEL, uptime_s};
 
 /// Release public keys trusted by this firmware (`keys/*.pub.hex`). To
@@ -93,6 +91,7 @@ struct OtaState {
     slot: u8,
     /// Partitions are OTA-capable (otadata + two app slots found).
     capable: bool,
+    layout: Option<OtaLayout>,
     session: Session,
     off: u32,
     len: u32,
@@ -118,6 +117,7 @@ static STATE: Mutex<Raw, OtaState> = Mutex::new(OtaState {
     },
     slot: 0,
     capable: false,
+    layout: None,
     session: Session::Idle,
     off: 0,
     len: 0,
@@ -197,69 +197,107 @@ async fn update_record(f: impl FnOnce(&mut OtaRecord)) {
 }
 
 // --- flash helpers ----------------------------------------------------------
+//
+// The partition table and otadata are read with aligned `read_nor` through
+// the one shared `FlashStorage` and parsed by `tank_core::partition` (host
+// tested against the table installed on the board). 0.2.0 used
+// esp-bootloader-esp-idf's reader on a second, stolen `FlashStorage`, which
+// failed on the board; that reader still runs once at boot as a diagnostic.
 
-fn flash() -> FlashStorage<'static> {
-    // SAFETY: esp-storage operations are synchronous and run to completion
-    // inside a critical section; the config store holds the other instance and
-    // only touches the `nvs` range, this one only otadata and the app slots.
-    FlashStorage::new(unsafe { FLASH::steal() })
+/// Word-aligned buffer: `read_nor` reads straight into it.
+#[repr(C, align(4))]
+struct Aligned<const N: usize>([u8; N]);
+
+#[derive(Debug)]
+#[allow(dead_code)] // fields are only read through Debug, in the boot log
+enum LayoutError {
+    Read(FlashStorageError),
+    Table(TableError),
 }
 
-struct Layout {
-    otadata: u32,
-    slots: [(u32, u32); 2],
-    booted: Option<u8>,
+fn read_layout() -> Result<OtaLayout, LayoutError> {
+    let mut buf = Box::new(Aligned([0u8; part::TABLE_MAX_LEN]));
+    with_flash(|f| f.read_nor(part::TABLE_OFFSET, &mut buf.0)).map_err(LayoutError::Read)?;
+    OtaLayout::parse(&buf.0).map_err(LayoutError::Table)
 }
 
-fn layout(flash: &mut FlashStorage<'static>) -> Option<Layout> {
-    let mut buf = [0u8; PARTITION_TABLE_MAX_LEN];
-    let pt = partitions::read_partition_table(flash, &mut buf).ok()?;
-    let find = |t| pt.find_partition(t).ok().flatten();
-    let otadata = find(PartitionType::Data(DataPartitionSubType::Ota))?;
-    let a = find(PartitionType::App(AppPartitionSubType::Ota0))?;
-    let b = find(PartitionType::App(AppPartitionSubType::Ota1))?;
-    let booted = pt.booted_partition().ok().flatten().and_then(|p| match p.partition_type() {
-        PartitionType::App(AppPartitionSubType::Ota0) => Some(0),
-        PartitionType::App(AppPartitionSubType::Ota1) => Some(1),
-        _ => None,
-    });
-    Some(Layout {
-        otadata: otadata.offset(),
-        slots: [(a.offset(), a.len()), (b.offset(), b.len())],
-        booted,
-    })
-}
-
-/// Run `f` with the otadata accessor.
-fn with_otadata<R>(f: impl FnOnce(&mut Ota<'_, 'static>) -> Result<R, partitions::Error>) -> Result<R, partitions::Error> {
-    let mut flash = flash();
-    let mut buf = [0u8; PARTITION_TABLE_MAX_LEN];
-    let pt = partitions::read_partition_table(&mut flash, &mut buf)?;
-    let part = pt
-        .find_partition(PartitionType::Data(DataPartitionSubType::Ota))?
-        .ok_or(partitions::Error::Invalid)?;
-    let mut ota = Ota::new(part.as_flash_region(&mut flash), 2)?;
-    f(&mut ota)
-}
-
-fn subtype(slot: u8) -> AppPartitionSubType {
-    if slot == 0 { AppPartitionSubType::Ota0 } else { AppPartitionSubType::Ota1 }
-}
-
-fn img_state(s: OtaImageState) -> ImgState {
-    match s {
-        OtaImageState::New => ImgState::New,
-        OtaImageState::PendingVerify => ImgState::PendingVerify,
-        OtaImageState::Valid => ImgState::Valid,
-        OtaImageState::Invalid => ImgState::Invalid,
-        OtaImageState::Aborted => ImgState::Aborted,
-        OtaImageState::Undefined => ImgState::Undefined,
+/// What esp-bootloader-esp-idf's partition reader says, for the boot log.
+fn crate_reader_diagnostic() {
+    let mut buf = vec![0u8; partitions::PARTITION_TABLE_MAX_LEN];
+    let r = with_flash(|f| partitions::read_partition_table(f, &mut buf).map(|pt| pt.len()));
+    match r {
+        Ok(n) => info!("ota: diag: crate partition reader ok ({n} entries)"),
+        Err(e) => warn!("ota: diag: crate partition reader failed: {e:?}"),
     }
 }
 
-fn set_state(state: OtaImageState) {
-    if let Err(e) = with_otadata(|o| o.set_current_ota_state(state)) {
-        error!("ota: writing otadata state {state:?} failed: {e:?}");
+/// Flash address mapped at the start of the running image (MMU entry 0),
+/// as esp-bootloader-esp-idf's `booted_partition` reads it on the C6.
+fn booted_paddr() -> u32 {
+    critical_section::with(|_| unsafe {
+        ((0x6000_2000 + 0x380) as *mut u32).write_volatile(0); // SPI_MEM_MMU_ITEM_INDEX
+        (((0x6000_2000 + 0x37c) as *const u32).read_volatile() & 0xff) << 16 // SPI_MEM_MMU_ITEM_CONTENT
+    })
+}
+
+fn otadata_sector(lay: &OtaLayout, i: usize) -> u32 {
+    lay.otadata.offset + i as u32 * part::OTADATA_SECTOR
+}
+
+fn read_otadata(lay: &OtaLayout) -> Result<OtaData, FlashStorageError> {
+    let mut d = [None, None];
+    for (i, e) in d.iter_mut().enumerate() {
+        let mut b = Aligned([0u8; part::ENTRY_LEN]);
+        with_flash(|f| f.read_nor(otadata_sector(lay, i), &mut b.0))?;
+        *e = OtaEntry::decode(&b.0);
+    }
+    Ok(OtaData(d))
+}
+
+/// Erase one otadata sector and write `e` at its start (as ESP-IDF does).
+fn write_otadata(lay: &OtaLayout, sector: usize, e: OtaEntry) -> Result<(), FlashStorageError> {
+    let at = otadata_sector(lay, sector);
+    let b = Aligned(e.encode());
+    with_flash(|f| {
+        f.erase(at, at + part::OTADATA_SECTOR)?;
+        f.write_nor(at, &b.0)
+    })?;
+    info!("ota: otadata[{sector}] = seq {} {:?} (slot {})", e.seq, e.state, e.slot());
+    Ok(())
+}
+
+fn img_state(s: PartState) -> ImgState {
+    match s {
+        PartState::New => ImgState::New,
+        PartState::PendingVerify => ImgState::PendingVerify,
+        PartState::Valid => ImgState::Valid,
+        PartState::Invalid => ImgState::Invalid,
+        PartState::Aborted => ImgState::Aborted,
+        PartState::Undefined | PartState::Other(_) => ImgState::Undefined,
+    }
+}
+
+async fn cached_layout() -> Option<OtaLayout> {
+    STATE.lock().await.layout
+}
+
+/// Rewrite the selected otadata entry (the running image) with `state`.
+fn set_state_in(lay: &OtaLayout, state: PartState) {
+    let r = read_otadata(lay).map(|d| d.with_state(state));
+    match r {
+        Ok(Some((sector, e))) => {
+            if let Err(err) = write_otadata(lay, sector, e) {
+                error!("ota: writing otadata state {state:?} failed: {err:?}");
+            }
+        }
+        Ok(None) => error!("ota: otadata empty; cannot set {state:?}"),
+        Err(err) => error!("ota: reading otadata failed: {err:?}"),
+    }
+}
+
+async fn set_state(state: PartState) {
+    if let Some(lay) = cached_layout().await {
+        set_state_in(&lay, state);
     }
 }
 
@@ -267,7 +305,12 @@ fn set_state(state: OtaImageState) {
 /// the previous slot.
 pub fn roll_back_now() -> ! {
     warn!("ota: rolling back to the previous image");
-    set_state(OtaImageState::Invalid);
+    // Called from the boot path (state not shared yet) and from tasks; never
+    // wait on the async lock here.
+    let lay = STATE.try_lock().ok().and_then(|st| st.layout).or_else(|| read_layout().ok());
+    if let Some(lay) = lay {
+        set_state_in(&lay, PartState::Invalid);
+    }
     esp_hal::system::software_reset()
 }
 
@@ -286,60 +329,68 @@ pub struct BootResult {
 /// anything that could crash, then calls [`publish_record`].
 pub fn boot_check(mut rec: OtaRecord) -> BootResult {
     let before = rec;
-    let mut flash = flash();
-    let Some(lay) = layout(&mut flash) else {
-        warn!("ota: partition table has no otadata/ota_0/ota_1; OTA disabled (flash partitions.csv once over USB)");
-        return BootResult { rec, save: false, roll_back: false };
-    };
-    let Some(booted) = lay.booted else {
-        warn!("ota: running image is not in ota_0/ota_1; OTA disabled");
-        return BootResult { rec, save: false, roll_back: false };
-    };
-    let (selected, state) = match with_otadata(|o| Ok((o.current_app_partition()?, o.current_ota_state().ok()))) {
-        Ok(v) => v,
+    let disabled = |rec| BootResult { rec, save: false, roll_back: false };
+    crate_reader_diagnostic();
+    let lay = match read_layout() {
+        Ok(l) => l,
         Err(e) => {
-            error!("ota: otadata unreadable: {e:?}; OTA disabled");
-            return BootResult { rec, save: false, roll_back: false };
+            let cap = with_flash(|f| f.capacity());
+            error!(
+                "ota: partition table at {:#x} unusable: {e:?} (flash capacity {cap:#x}); OTA disabled",
+                part::TABLE_OFFSET
+            );
+            return disabled(rec);
         }
     };
+    let paddr = booted_paddr();
+    let Some(booted) = lay.slot_at(paddr) else {
+        warn!("ota: running image at {paddr:#x} is not in ota_0/ota_1 ({lay:?}); OTA disabled");
+        return disabled(rec);
+    };
+    let data = match read_otadata(&lay) {
+        Ok(d) => d,
+        Err(e) => {
+            error!("ota: otadata at {:#x} unreadable: {e:?}; OTA disabled", lay.otadata.offset);
+            return disabled(rec);
+        }
+    };
+    let active = data.active().and_then(|i| data.0[i]);
+    if let Some(a) = active
+        && a.slot() != booted
+    {
+        warn!("ota: otadata selects slot {} but slot {booted} is running", a.slot());
+    }
     let input = BootInput {
-        otadata_empty: selected == AppPartitionSubType::Factory,
+        otadata_empty: data.is_empty(),
         booted_slot: booted,
-        selected_slot: if selected == AppPartitionSubType::Ota1 { 1 } else { 0 },
-        state: state.map(img_state).unwrap_or(ImgState::Undefined),
+        selected_slot: active.map_or(0, |a| a.slot()),
+        state: active.map_or(ImgState::Undefined, |a| img_state(a.state)),
     };
     let action = rec.on_boot(&input);
     info!(
-        "ota: fw {FW_VERSION} ({FW_CODE}) in slot {booted}, otadata {:?}/{:?} -> {action:?} (otadata at {:#x})",
-        selected, input.state, lay.otadata
+        "ota: fw {FW_VERSION} ({FW_CODE}) in slot {booted}, otadata {:?} -> {action:?}",
+        data.0
     );
     {
         // Not yet shared; no other task runs.
         let mut st = STATE.try_lock().expect("ota state free at boot");
         st.slot = booted;
         st.capable = true;
+        st.layout = Some(lay);
     }
     let changed = rec != before;
     match action {
         BootAction::InitOtadata => {
-            // Select ota_0 first: the crate computes a wrong sequence number
-            // when switching straight from "factory" (empty) to ota_1.
-            let r = with_otadata(|o| {
-                o.set_current_app_partition(AppPartitionSubType::Ota0)?;
-                if booted == 1 {
-                    o.set_current_app_partition(AppPartitionSubType::Ota1)?;
-                }
-                o.set_current_ota_state(OtaImageState::Valid)
-            });
-            if let Err(e) = r {
-                error!("ota: initialising otadata failed: {e:?}");
+            let (sector, e) = data.select(booted, PartState::Valid);
+            if let Err(err) = write_otadata(&lay, sector, e) {
+                error!("ota: initialising otadata failed: {err:?}");
             }
         }
-        BootAction::MarkValid => set_state(OtaImageState::Valid),
+        BootAction::MarkValid => set_state_in(&lay, PartState::Valid),
         BootAction::Normal => {}
         BootAction::Trial { attempt } => {
             warn!("ota: new image on trial, boot {attempt}/{}", core_ota::MAX_BOOT_ATTEMPTS);
-            set_state(OtaImageState::PendingVerify);
+            set_state_in(&lay, PartState::PendingVerify);
             TRIAL.store(true, Ordering::Relaxed);
         }
         BootAction::RollBack => {
@@ -403,7 +454,7 @@ pub async fn supervisor_task(mut rwdt: esp_hal::rtc_cntl::Rwdt) {
                     "ota: image confirmed (server {}, phone {})",
                     health.server_reached, health.ble_confirm
                 );
-                set_state(OtaImageState::Valid);
+                set_state(PartState::Valid).await;
                 TRIAL.store(false, Ordering::Relaxed);
                 update_record(|r| r.confirmed(FW_CODE)).await;
                 INFO_CHANGED.signal(());
@@ -450,7 +501,7 @@ impl Drop for BusyGuard {
 /// Streams one `.wwota` file into the inactive slot. Shared by both paths.
 pub struct Writer {
     _busy: BusyGuard,
-    flash: FlashStorage<'static>,
+    lay: OtaLayout,
     slot: u8,
     base: u32,
     size: u32,
@@ -472,18 +523,14 @@ impl Writer {
     /// BLE BEGIN). Counts the attempt (`ota.n`).
     pub async fn begin(file_len: u32, source: Source) -> Result<Self, Status> {
         let busy = BusyGuard::take().ok_or(Status::Busy)?;
-        let (slot, capable) = {
+        let (slot, lay) = {
             let st = STATE.lock().await;
-            (st.slot, st.capable)
+            (st.slot, st.layout)
         };
-        if !capable {
-            return Err(Status::FlashError);
-        }
+        let lay = lay.ok_or(Status::FlashError)?;
         core_ota::check_gate(&gate(0))?;
-        let mut flash = flash();
-        let lay = layout(&mut flash).ok_or(Status::FlashError)?;
         let next = 1 - slot;
-        let (base, size) = lay.slots[next as usize];
+        let part::Region { offset: base, size } = lay.slots[next as usize];
         if file_len <= HEADER_LEN as u32 || file_len - HEADER_LEN as u32 > size {
             return Err(Status::TooLarge);
         }
@@ -492,7 +539,7 @@ impl Writer {
         info!("ota: {source:?} session for {file_len} bytes into slot {next} at {base:#x}");
         Ok(Writer {
             _busy: busy,
-            flash,
+            lay,
             slot: next,
             base,
             size,
@@ -559,9 +606,8 @@ impl Writer {
         }
         let at = self.base + self.flushed;
         self.sector[self.fill..].fill(0xFF);
-        self.flash
-            .erase(at, at + SECTOR as u32)
-            .and_then(|_| self.flash.write_nor(at, &self.sector))
+        let sector = &self.sector;
+        with_flash(|f| f.erase(at, at + SECTOR as u32).and_then(|_| f.write_nor(at, sector)))
             .map_err(|e| {
                 error!("ota: flash write at {at:#x} failed: {e:?}");
                 Status::FlashError
@@ -587,14 +633,18 @@ impl Writer {
         }
         // Read the slot back: catches flash write errors.
         let mut h = Hasher::new();
-        let mut buf = [0u8; 1024];
+        let mut buf = Aligned([0u8; 1024]);
         let mut done = 0u32;
         while done < header.image_size {
-            let n = (header.image_size - done).min(buf.len() as u32) as usize;
-            self.flash
-                .read(self.base + done, &mut buf[..n])
-                .map_err(|_| Status::FlashError)?;
-            h.update(&buf[..n]);
+            let n = (header.image_size - done).min(buf.0.len() as u32) as usize;
+            // read_nor wants a multiple of 4; the slot has room past the image.
+            let rd = (n + 3) & !3;
+            let at = self.base + done;
+            with_flash(|f| f.read_nor(at, &mut buf.0[..rd])).map_err(|e| {
+                error!("ota: read-back at {at:#x} failed: {e:?}");
+                Status::FlashError
+            })?;
+            h.update(&buf.0[..n]);
             done += n as u32;
         }
         let back: [u8; 32] = h.finalize().into();
@@ -606,11 +656,12 @@ impl Writer {
         // sees a stale pending record and reports `interrupted`.
         let (code, slot, source) = (header.version_code, self.slot, self.source);
         update_record(|r| r.activated(code, slot, source)).await;
-        with_otadata(|o| {
-            o.set_current_app_partition(subtype(slot))?;
-            o.set_current_ota_state(OtaImageState::New)
-        })
-        .map_err(|e| {
+        read_otadata(&self.lay)
+            .and_then(|d| {
+                let (sector, e) = d.select(slot, PartState::New);
+                write_otadata(&self.lay, sector, e)
+            })
+            .map_err(|e| {
             error!("ota: switching otadata failed: {e:?}");
             Status::FlashError
         })?;

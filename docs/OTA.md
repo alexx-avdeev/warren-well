@@ -59,11 +59,17 @@ Source, ESP-IDF `release/v6.1` (what espflash 4.6's
 * If the selected image fails to load, the bootloader tries the other app
   partitions.
 
-`esp-bootloader-esp-idf` 0.6 quirks the firmware works around
-(`src/app/ota.rs`): switching from empty otadata ("factory") straight to
-`ota_1` computes sequence number 0, so the first initialisation always selects
-`ota_0` first; and a new otadata entry inherits the old state of the sector it
-overwrites, so every switch sets the state explicitly.
+The firmware reads and writes the partition table and otadata itself
+(`crates/tank-core/src/partition.rs`, host-tested against the table espflash
+4.6.0 generates from `partitions.csv` and the entry the bootloader writes),
+through the single `FlashStorage` in `src/app/flash.rs`. It does not use
+`esp-bootloader-esp-idf`'s partition reader or `Ota` API: 0.2.0 did, and on
+the board the reader failed (OTA stayed disabled, §11); the crate's `Ota` also
+computes sequence 0 when switching from empty otadata straight to `ota_1`, and
+lets a new entry inherit the old sector's state. A new selection is always
+written to the sector that does *not* hold the currently selected entry, with
+`seq` chosen so that `(seq - 1) % 2` is the target slot, and an explicit
+state. The crate's reader still runs once per boot as a logged diagnostic.
 
 ## 2. Release file (`.wwota`)
 
@@ -229,8 +235,9 @@ OTA record in flash (`nvs` map key 2): `pending_code`, `pending_slot`,
 **Every boot**, first thing after `esp_hal::init`:
 
 1. otadata empty (first boot after USB flash) → write an entry selecting the
-   booted slot, state `VALID`. (Also avoids a sequence-number bug in
-   esp-bootloader-esp-idf 0.6 when switching from "factory" to `ota_1`.)
+   booted slot, state `VALID`. (In practice the bootloader has already
+   written `seq 1` with no state on the first boot after a USB flash, so this
+   is the `MarkValid` case below.)
 2. Booted slot ≠ `pending_slot` while a pending record exists → the bootloader
    fell back: record `last = rolled_back`, `blocked_code = pending_code`, clear
    pending.
@@ -489,7 +496,7 @@ espflash 4.6.0):
 
 ```sh
 cd ~/Development/Projects/warren-well
-git fetch origin && git checkout feature/ota   # or main, once PRs #3 and #4 are merged
+git fetch origin && git checkout fix/ota-partition-read   # or main, once that PR is merged
 cargo build --release --no-default-features
 espflash flash --chip esp32c6 --port /dev/cu.usbmodem2101 \
   --partition-table partitions.csv --flash-size 16mb --erase-parts otadata \
@@ -506,15 +513,22 @@ What happens:
   at 0x8000, and the app into `ota_0` at 0x20000, and erases otadata
   (0x10000-0x11fff, which held the start of the old app).
 * The OTA record (nvs map key 2) did not exist before 0.2.0 (0.1.x only used
-  key 1, the config), so the first boot starts from an empty record:
+  key 1, the config; 0.2.0 found no usable partition table and never wrote
+  it), so the first boot starts from an empty record:
   `last: none`, nothing blocked, no false `rolled_back`. A record that does
   not decode, or has another format version, is also treated as empty.
 * **NVS is kept**: `nvs` stays at 0x9000, 24 KB, and espflash does not touch
   it, so Wi-Fi credentials, server URL, token and calibration survive. Do
   **not** pass `--erase-all` (that wipes them; the board would need BLE
   provisioning again and re-enrolment on the server).
-* First boot logs `ota: fw 0.2.0 (2000) in slot 0 … -> InitOtadata` (or
-  `MarkValid`), and the board reports `fw_code: 2000`, `ota.img: valid`.
+* First boot logs, in this order:
+  `flash: 16384 KB detected, encryption false`,
+  `ota: diag: crate partition reader ok (5 entries)` (or `failed: …`; either
+  way it is only a diagnostic),
+  `ota: fw 0.2.1 (2001) in slot 0, otadata [Some(OtaEntry { seq: 1, state: Undefined }), None] -> MarkValid`,
+  `ota: otadata[0] = seq 1 Valid (slot 0)`, then `config loaded from flash`.
+  The board reports `fw_code: 2001`, `ota.img: valid`, and the BLE OTA info
+  shows `"img":"valid"`. Any `ota: … OTA disabled` line means it did not work.
 * iPhones that saw the board before may need Bluetooth toggled once to see the
   new OTA service (§6).
 
@@ -523,13 +537,25 @@ From then on, USB flashing for development (`cargo run`) still works: it writes
 
 ## 11. Risks and things to check on the bench
 
-* **Not exercised on hardware yet.** First real check: flash 0.2.0 over USB,
-  then publish a 0.2.1 and watch the serial log through download, reboot,
-  trial, confirm. Then a deliberately bad 0.2.2 (e.g. `panic!()` after boot)
+* **0.2.0 on the board: OTA disabled.** The one-time USB flash of 0.2.0
+  (2026-12-05) installed the new table and the bootloader booted `ota_0`, but
+  the app logged `partition table has no otadata/ota_0/ota_1; OTA disabled`.
+  0.2.0 read the table through `esp-bootloader-esp-idf` 0.6 on a second
+  `FlashStorage` built from `FLASH::steal()`, and swallowed the error. Reading
+  the crate sources did not show a definite cause (the table bytes, MD5 and
+  the crate's checks all agree; `FlashStorage::new` re-runs flash-size
+  detection, the crate reads through the unaligned `read` path with a 4 KB
+  stack buffer). 0.2.1 avoids all of it (one shared `FlashStorage`, own
+  parser, aligned `read_nor`, exact errors logged) and keeps the crate
+  reader as a diagnostic, so the next boot log shows which part failed.
+* **Not exercised end to end on hardware yet.** First real check: flash 0.2.1
+  over USB, then publish a 0.2.2 and watch the serial log through download, reboot,
+  trial, confirm. Then a deliberately bad 0.2.3 (e.g. `panic!()` after boot)
   to see the three-boot rollback, and one that never reaches the server
   (wrong API path compiled in) for the 10-minute rollback.
 * Bootloader behaviour is taken from ESP-IDF source (§1), not observed.
-* Flash erases (4 KB, ~45 ms each, interrupts off) run while Wi-Fi/BLE are
+* Flash erases (4 KB, ~45 ms each, interrupts off; erase + write of a sector
+  happen under one lock of the shared flash) run while Wi-Fi/BLE are
   active; a download or transfer may slow down but should not drop links.
   BLE window 2 KB keeps in-flight packets under trouble-host's 16-packet pool.
 * BLE while Wi-Fi is down or unconfigured relies on the existing coexistence
