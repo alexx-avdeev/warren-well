@@ -243,11 +243,12 @@ notifications before writing anything.
 ### Info JSON
 
 ```json
-{"id":"f0f5bd0bece4","fw":"0.2.0","code":2000,"slot":0,"img":"valid",
- "ota":"idle","off":0,"len":0,"last":"none","last_code":null,"err":null}
+{"id":"f0f5bd0bece4","fw":"0.2.0","code":2000,"img":"valid",
+ "ota":"idle","off":0,"len":0,"last":"none","lc":null,"err":null}
 ```
 
-`ota` = session state: `idle`, `rx` (receiving), `verify`, `done` (rebooting into
+Hard cap **180 bytes** (fits a notification at ATT MTU 185); version strings are
+limited to `x.y.z` with each part < 1000. `lc` = last_code. `ota` = session state: `idle`, `rx` (receiving), `verify`, `done` (rebooting into
 the new image), `error`. `off`/`len` = progress in bytes. `id` is the device id
 the server knows (`device_id`). Notified on every state change and about every
 16 KB of progress.
