@@ -1,0 +1,8 @@
+# Picked up by `espflash` / `cargo run` from the project root.
+# OTA layout: ota_0/ota_1 + otadata (docs/OTA.md). espflash writes the app
+# to the first app partition (ota_0).
+[idf]
+partition_table = "partitions.csv"
+
+[flash]
+size = "16MB"

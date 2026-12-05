@@ -16,7 +16,7 @@ use picoserve::extract::Json;
 use picoserve::response::{IntoResponse, Response};
 use picoserve::routing::{PathRouter, get, post};
 use serde::{Deserialize, Serialize};
-use tank_core::FIRMWARE_VERSION;
+use crate::app::ota::FW_VERSION as FIRMWARE_VERSION;
 use tank_core::config::{ConfigPatch, PublicConfig};
 use tank_core::level::{Event, Level, LevelState};
 
@@ -31,6 +31,8 @@ struct Status {
     device_id: String<12>,
     name: String<32>,
     fw: &'static str,
+    fw_code: u32,
+    ota: tank_core::ota::OtaReport,
     uptime_s: u64,
     wifi_connected: bool,
     ip: Option<String<15>>,
@@ -130,6 +132,8 @@ async fn status() -> impl IntoResponse {
         device_id,
         name,
         fw: FIRMWARE_VERSION,
+        fw_code: crate::app::ota::FW_CODE,
+        ota: crate::app::ota::report_block().await,
         uptime_s: uptime_s(),
         wifi_connected: net.connected,
         ip,

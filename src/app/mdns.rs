@@ -10,7 +10,7 @@ use embassy_time::{Duration, Instant, Timer};
 use heapless::String;
 use log::{debug, info, warn};
 use tank_core::mdns::{self, Browser, Host, MDNS_GROUP, MDNS_PORT};
-use tank_core::FIRMWARE_VERSION;
+use crate::app::ota::FW_VERSION as FIRMWARE_VERSION;
 
 use crate::app::state::{mdns_hostname, Discovered, CONFIG, DEVICE_ID, DISCOVERED, NET, REDISCOVER, REPORT_NOW};
 

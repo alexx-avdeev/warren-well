@@ -5,16 +5,16 @@ use log::{info, warn};
 use tank_core::config::DeviceConfig;
 
 use crate::app::state::{BLE_WINDOW, COMMANDS, CONFIG, Command, LEVEL, REPORT_NOW, WIFI_RECONNECT};
-use crate::app::storage::ConfigStore;
+use crate::app::storage::STORE;
 
-pub async fn run(mut store: ConfigStore) -> ! {
+pub async fn run() -> ! {
     loop {
         let cmd = COMMANDS.receive().await;
         info!("command: {cmd:?}");
         match cmd {
             Command::SaveConfig { reconnect_wifi } => {
                 let cfg = CONFIG.lock().await.clone();
-                store.save(&cfg).await;
+                save(&cfg).await;
                 if reconnect_wifi {
                     WIFI_RECONNECT.signal(());
                 }
@@ -38,12 +38,12 @@ pub async fn run(mut store: ConfigStore) -> ! {
                     );
                     cfg.clone()
                 };
-                store.save(&cfg).await;
+                save(&cfg).await;
             }
             Command::FactoryReset => {
                 let cfg = DeviceConfig::default();
                 *CONFIG.lock().await = cfg.clone();
-                store.save(&cfg).await;
+                save(&cfg).await;
                 reboot().await;
             }
             Command::TestReport => REPORT_NOW.signal(()),
@@ -54,11 +54,17 @@ pub async fn run(mut store: ConfigStore) -> ! {
                     cfg.api_token.clear();
                     cfg.clone()
                 };
-                store.save(&cfg).await;
+                save(&cfg).await;
                 info!("enrol: token cleared, re-enrolling");
                 REPORT_NOW.signal(());
             }
         }
+    }
+}
+
+async fn save(cfg: &DeviceConfig) {
+    if let Some(store) = STORE.lock().await.as_mut() {
+        store.save(cfg).await;
     }
 }
 

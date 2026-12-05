@@ -2,7 +2,7 @@
 edition      = "2024"
 name         = "water_meter"
 rust-version = "1.95"
-version      = "0.1.0"
+version      = "0.2.1"
 
 [[bin]]
 name = "water_meter"
@@ -10,6 +10,7 @@ path = "./src/main.rs"
 
 [workspace]
 members = ["crates/tank-core"]
+exclude = ["tools/ota-tool"]
 
 [features]
 default = ["sim-sensor"]
@@ -48,6 +49,7 @@ esp-backtrace = { version = "0.20.0", features = [
   "esp32c6",
   "panic-handler",
   "println",
+  "custom-halt",
 ] }
 esp-println = { version = "0.18.0", features = ["esp32c6", "log-04"] }
 # for more networking protocol support see https://crates.io/crates/edge-net
@@ -91,6 +93,7 @@ serde-json-core = "0.7.0"
 picoserve       = { version = "0.20.1", features = ["embassy", "log", "json"] }
 esp-storage     = { version = "0.10.0", features = ["esp32c6", "embedded-storage"] }
 embedded-storage       = "0.3.1"
+sha2                   = { version = "0.10.9", default-features = false }
 embedded-storage-async = "0.4.1"
 embassy-embedded-hal   = "0.6.0"
 sequential-storage     = { version = "8.0.2", features = ["postcard"] }

@@ -2,7 +2,9 @@
 include = ["esp-config.toml"]
 
 [target.riscv32imac-unknown-none-elf]
-runner = "espflash flash --monitor --chip esp32c6"
+# --erase-parts otadata: a USB flash always writes ota_0, so make the
+# bootloader boot it even if an OTA update had selected ota_1.
+runner = "espflash flash --monitor --chip esp32c6 --erase-parts otadata"
 
 [build]
 rustflags = [

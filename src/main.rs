@@ -19,7 +19,7 @@ use esp_hal::timer::timg::TimerGroup;
 use esp_radio::ble::controller::BleConnector;
 use esp_radio::wifi::{ControllerConfig, Interface, WifiController};
 use log::info;
-use tank_core::FIRMWARE_VERSION;
+use app::ota::FW_VERSION as FIRMWARE_VERSION;
 use tank_core::payload::device_id;
 
 use app::state::{BLE_WINDOW, BOOT_ID, CONFIG, DEVICE_ID};
@@ -51,12 +51,30 @@ async fn main(spawner: Spawner) -> ! {
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
+    // --- OTA boot check: before any radio, sensor or task ---------------------
+    // Counts trial boots of a new image and persists that first, so an image
+    // that crashes later in init is still rolled back (docs/OTA.md §5).
+    app::flash::init(peripherals.FLASH);
+    let mut store = app::storage::ConfigStore::new();
+    let boot = app::ota::boot_check(store.load_ota().await);
+    if boot.save {
+        store.save_ota(&boot.rec).await;
+    }
+    if boot.roll_back {
+        app::ota::roll_back_now();
+    }
+    app::ota::publish_record(boot.rec);
+    // A trial image that hangs (rather than panics) during the init below
+    // must still reset: arm the watchdog now; the supervisor feeds it.
+    let mut rtc = esp_hal::rtc_cntl::Rtc::new(peripherals.RTC_TIMER);
+    app::ota::arm_trial_watchdog(&mut rtc.rwdt);
+
     // --- persistent config -------------------------------------------------
-    let mut store = app::storage::ConfigStore::new(peripherals.FLASH);
     match store.load().await {
         Some(cfg) => *CONFIG.lock().await = cfg,
         None => apply_build_defaults(&mut *CONFIG.lock().await),
     }
+    *app::storage::STORE.lock().await = Some(store);
 
     // --- radios -------------------------------------------------------------
     let rng = Rng::new();
@@ -120,11 +138,21 @@ async fn main(spawner: Spawner) -> ! {
         spawner.spawn(app::level_task::level_task(trigger, echo).unwrap());
     }
 
+    // Confirms or rolls back a new image on trial (no-op otherwise).
+    spawner.spawn(app::ota::supervisor_task(rtc.rwdt).unwrap());
+
     // BLE is discoverable for a few minutes after every boot.
     BLE_WINDOW.signal(());
 
-    // Control loop owns the flash store and runs forever.
-    app::control::run(store).await
+    // Control loop runs forever.
+    app::control::run().await
+}
+
+/// Panics end in a reset instead of esp-backtrace's default halt, so a field
+/// board never sits dead, and a crashing trial image counts a failed boot.
+#[unsafe(no_mangle)]
+pub extern "Rust" fn custom_halt() -> ! {
+    esp_hal::system::software_reset()
 }
 
 /// Development convenience: `WIFI_SSID`, `WIFI_PASSWORD`, `API_URL` and `API_TOKEN` set in
