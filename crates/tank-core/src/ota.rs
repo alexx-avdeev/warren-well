@@ -921,6 +921,40 @@ mod tests {
     }
 
     #[test]
+    fn empty_record_after_usb_flash_reports_nothing_false() {
+        // 0.1.x never wrote nvs key 2, so the first 0.2.x boot starts from
+        // OtaRecord::new() (also used when the stored record does not decode).
+        let states = [
+            ImgState::New,
+            ImgState::PendingVerify,
+            ImgState::Valid,
+            ImgState::Invalid,
+            ImgState::Aborted,
+            ImgState::Undefined,
+        ];
+        for empty in [true, false] {
+            for booted in 0..2u8 {
+                for selected in 0..2u8 {
+                    for state in states {
+                        let mut rec = OtaRecord::new();
+                        rec.on_boot(&BootInput {
+                            otadata_empty: empty,
+                            booted_slot: booted,
+                            selected_slot: selected,
+                            state,
+                        });
+                        assert_eq!(rec.last, Last::None, "{empty} {booted} {selected} {state:?}");
+                        assert_eq!((rec.blocked_code, rec.err, rec.n), (0, None, 0));
+                    }
+                }
+            }
+        }
+        // Bytes that are not a record do not decode (storage then uses new()).
+        assert!(postcard::from_bytes::<OtaRecord>(&[]).is_err());
+        assert!(postcard::from_bytes::<OtaRecord>(&[1, 0xff, 0xff]).is_err());
+    }
+
+    #[test]
     fn record_postcard_roundtrip() {
         let mut rec = OtaRecord::new();
         rec.activated(3000, 1, Source::Ble);

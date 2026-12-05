@@ -244,9 +244,14 @@ OTA record in flash (`nvs` map key 2): `pending_code`, `pending_slot`,
 The boot check runs right after the heap is set up, before any radio,
 sensor or task, and persists `boot_attempts` first. Panics end in a
 **reset** (esp-backtrace `custom-halt` → `software_reset`; its default would
-halt forever), so a crashing image burns its attempts. During the trial the
-RTC watchdog (30 s, system reset) is fed only by the supervisor task, so a
-wedged executor also resets. A panic *before* the boot check (inside
+halt forever), so a crashing image burns its attempts. On a trial boot
+the RTC watchdog (30 s, system reset) is armed right after the boot check,
+before radios, BLE and the sensor start, so a hang during init resets too.
+From then on the supervisor task feeds it every 5 s, unconditionally and from
+that task only: if the executor wedges, the task stops and the board resets
+(a failed boot attempt). Feeding is deliberately not tied to the level task's
+sample counter (the sample interval is configurable); a level task that never
+samples fails the health check and is rolled back at the deadline instead. A panic *before* the boot check (inside
 `esp_hal::init`) would still loop; that code is the same in every release.
 
 **Confirm (mark `VALID`)** when all of:
@@ -483,7 +488,8 @@ The board currently runs 0.1.x with espflash's default table (one big
 espflash 4.6.0):
 
 ```sh
-cd ~/Development/Projects/warren-well     # on the merged branch with this work
+cd ~/Development/Projects/warren-well
+git fetch origin && git checkout feature/ota   # or main, once PRs #3 and #4 are merged
 cargo build --release --no-default-features
 espflash flash --chip esp32c6 --port /dev/cu.usbmodem2101 \
   --partition-table partitions.csv --flash-size 16mb --erase-parts otadata \
@@ -499,6 +505,10 @@ What happens:
 * espflash writes the bootloader (same one as before), the new partition table
   at 0x8000, and the app into `ota_0` at 0x20000, and erases otadata
   (0x10000-0x11fff, which held the start of the old app).
+* The OTA record (nvs map key 2) did not exist before 0.2.0 (0.1.x only used
+  key 1, the config), so the first boot starts from an empty record:
+  `last: none`, nothing blocked, no false `rolled_back`. A record that does
+  not decode, or has another format version, is also treated as empty.
 * **NVS is kept**: `nvs` stays at 0x9000, 24 KB, and espflash does not touch
   it, so Wi-Fi credentials, server URL, token and calibration survive. Do
   **not** pass `--erase-all` (that wipes them; the board would need BLE

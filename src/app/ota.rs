@@ -359,11 +359,11 @@ pub fn publish_record(rec: OtaRecord) {
 
 // --- supervisor -------------------------------------------------------------
 
-/// Confirms the trial image once healthy, or rolls it back. Feeds the RWDT
-/// from this task only, so a wedged executor resets the board (which counts
-/// as a failed boot attempt).
-#[embassy_executor::task]
-pub async fn supervisor_task(mut rwdt: esp_hal::rtc_cntl::Rwdt) {
+/// On a trial boot, arm the RTC watchdog (system reset after
+/// `WATCHDOG_S`) right after the boot check, before radios, BLE and the
+/// sensor start, so a hang anywhere in init resets the board and costs the
+/// image a boot attempt. [`supervisor_task`] feeds it from then on.
+pub fn arm_trial_watchdog(rwdt: &mut esp_hal::rtc_cntl::Rwdt) {
     if !on_trial() {
         return;
     }
@@ -371,6 +371,22 @@ pub async fn supervisor_task(mut rwdt: esp_hal::rtc_cntl::Rwdt) {
     rwdt.set_stage_action(RwdtStage::Stage0, RwdtStageAction::ResetSystem);
     rwdt.set_timeout(RwdtStage::Stage0, esp_hal::time::Duration::from_secs(WATCHDOG_S));
     rwdt.enable();
+    info!("ota: trial watchdog armed ({WATCHDOG_S} s)");
+}
+
+/// Confirms the trial image once healthy, or rolls it back. Feeds the RWDT
+/// armed by [`arm_trial_watchdog`] every 5 s, unconditionally, from this
+/// task only: if the executor wedges (a task that never yields) this task
+/// stops running and the board resets, which counts as a failed boot
+/// attempt. It is deliberately not tied to the level task's sample counter
+/// (the sample interval is configurable); a level task that never produces
+/// a sample fails the health check and is rolled back at the 10-minute
+/// deadline instead.
+#[embassy_executor::task]
+pub async fn supervisor_task(mut rwdt: esp_hal::rtc_cntl::Rwdt) {
+    if !on_trial() {
+        return;
+    }
     loop {
         Timer::after(Duration::from_secs(5)).await;
         rwdt.feed();

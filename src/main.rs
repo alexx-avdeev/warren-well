@@ -63,6 +63,10 @@ async fn main(spawner: Spawner) -> ! {
         app::ota::roll_back_now();
     }
     app::ota::publish_record(boot.rec);
+    // A trial image that hangs (rather than panics) during the init below
+    // must still reset: arm the watchdog now; the supervisor feeds it.
+    let mut rtc = esp_hal::rtc_cntl::Rtc::new(peripherals.RTC_TIMER);
+    app::ota::arm_trial_watchdog(&mut rtc.rwdt);
 
     // --- persistent config -------------------------------------------------
     match store.load().await {
@@ -134,7 +138,6 @@ async fn main(spawner: Spawner) -> ! {
     }
 
     // Confirms or rolls back a new image on trial (no-op otherwise).
-    let rtc = esp_hal::rtc_cntl::Rtc::new(peripherals.RTC_TIMER);
     spawner.spawn(app::ota::supervisor_task(rtc.rwdt).unwrap());
 
     // BLE is discoverable for a few minutes after every boot.
