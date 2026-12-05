@@ -1,7 +1,12 @@
 # OTA firmware updates: design and contract (v1)
 
-Status: **draft for review** (2026-12-05). Owner: firmware (warren-well).
-Reviewers: farm_management (server), Barnacle (iOS).
+Status: **agreed** (2026-12-05) between firmware (warren-well, owner),
+farm_management (server, PR alexx-avdeev/farm_management#110) and Barnacle (iOS);
+implemented on `feature/ota`. Not yet exercised on the real board.
+
+Quick links: [release steps](#9-releasing-a-new-version) ·
+[one-time USB flash](#10-one-time-usb-flash-to-the-ota-layout) ·
+[risks](#11-risks-and-things-to-check-on-the-bench).
 
 Two delivery paths, one mechanism:
 
@@ -28,7 +33,7 @@ ota_0,    app,  ota_0,   0x20000,  0x400000
 ota_1,    app,  ota_1,   0x420000, 0x400000
 ```
 
-Current image is 1.33 MB, so a 4 MB slot leaves room to grow; 7.8 MB stays free.
+The OTA-capable image is about 1.5 MB, so a 4 MB slot leaves room to grow; 7.8 MB stays free.
 No `factory` partition: the USB-flashed image lives in `ota_0`.
 
 Bootloader: the ESP-IDF v6.1 2nd-stage bootloader that espflash 4.6 ships.
@@ -37,6 +42,28 @@ time out a pending image by itself. It does skip an otadata entry whose state
 is `INVALID` or `ABORTED` and falls back to the other entry. Rollback is
 therefore driven by the application (§5), and works the same if a rollback-
 enabled bootloader is installed later.
+
+Source, ESP-IDF `release/v6.1` (what espflash 4.6's
+`resources/bootloaders/manifest.yaml` builds, with no rollback option):
+
+* `components/bootloader_support/src/bootloader_common_loader.c`:
+  `bootloader_common_ota_select_invalid()` is
+  `ota_seq == 0xFFFFFFFF || state == INVALID || state == ABORTED`, and
+  `bootloader_common_get_active_otadata()` only picks entries that are not
+  invalid and have a good CRC. Independent of the rollback option.
+* `components/bootloader_support/src/bootloader_utility.c`: the
+  `NEW → PENDING_VERIFY` rewrite is inside `#ifdef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`,
+  so here `NEW`/`PENDING_VERIFY` boot like valid entries and only the app
+  changes them. With empty otadata and no factory partition the bootloader
+  boots `ota_0`.
+* If the selected image fails to load, the bootloader tries the other app
+  partitions.
+
+`esp-bootloader-esp-idf` 0.6 quirks the firmware works around
+(`src/app/ota.rs`): switching from empty otadata ("factory") straight to
+`ota_1` computes sequence number 0, so the first initialisation always selects
+`ota_0` first; and a new otadata entry inherits the old state of the sector it
+overwrites, so every switch sets the state explicitly.
 
 ## 2. Release file (`.wwota`)
 
@@ -56,7 +83,7 @@ Header, little-endian, fixed offsets:
 | 12 | 4 | flags | 0 (reserved) |
 | 16 | 16 | product | `"warren-well-tank"` (exactly 16 bytes, no NUL) |
 | 32 | 8 | chip | `"esp32c6"` NUL-padded |
-| 40 | 32 | version | semver string, NUL-padded, e.g. `"0.2.0"` (same as the app descriptor) |
+| 40 | 32 | version | `x.y.z`, each part < 1000, NUL-padded, e.g. `"0.2.0"` (same as the app descriptor and Cargo.toml) |
 | 72 | 4 | version_code | u32, `major*1_000_000 + minor*1_000 + patch` (0.2.0 → 2000) |
 | 76 | 4 | image_size | u32, bytes of app image after the header |
 | 80 | 32 | image_sha256 | SHA-256 of the app image bytes |
@@ -78,9 +105,15 @@ the signature.
   `~/.config/warren-well/ota-signing-key` (mode 0600, override with
   `WW_OTA_KEY_FILE`). Never in git, on the bus, or in logs. Back it up in a
   password manager; losing it means a USB flash to install a new public key.
-* Host tool `tools/ota-tool` (Rust, std): `keygen`, `sign <app.bin> -o <file.wwota>`
-  (reads version from the image's app descriptor), `inspect <file.wwota>`,
-  `verify <file.wwota>`.
+* Real key: `key_id` **`55e1dc5d4fb44ddd`**, public key
+  `0da37818130a4fed95675b49cb3db0264e1fc54b5182ac568635e32e43914246`
+  (`keys/ota-release-ed25519.pub.hex`, PEM next to it; the server has a copy).
+* Host tool `tools/ota-tool.sh` (wraps the Rust crate in `tools/ota-tool`):
+  `keygen` (once; refuses to overwrite), `pubkey`, `sign <app.bin> -o <file.wwota>`
+  (reads the version from the image's app descriptor, refuses a key that is not
+  in `keys/`), `inspect <file.wwota>` (prints fields, both SHA-256s, checks the
+  signature against `keys/`).
+* Host tests use a throwaway key; the real seed is never printed by the tool.
 * Server and phone **may** verify the signature (Ruby: `OpenSSL::PKey` Ed25519
   with the PEM in `keys/`), but the device is the only enforcement point.
 
@@ -109,8 +142,11 @@ Added to `POST /tank_readings` and `POST /devices/enroll` bodies (existing
 ```json
 "fw": "0.2.0",
 "fw_code": 2000,
-"ota": {"slot": 1, "img": "valid", "last": "ok", "last_code": 2000, "err": null}
+"ota": {"slot": 1, "img": "valid", "last": "ok", "last_code": 2000, "err": null, "n": 3}
 ```
+
+Also in `GET /api/status` on the device. Report bodies are now up to 640 bytes
+(was 512).
 
 | Field | Values |
 |---|---|
@@ -119,7 +155,8 @@ Added to `POST /tank_readings` and `POST /devices/enroll` bodies (existing
 | `ota.img` | `valid` (confirmed), `pending` (new image on trial, §5) |
 | `ota.last` | outcome of the most recent update attempt: `none`, `ok` (installed and confirmed), `failed` (download/verify/flash error, nothing changed), `rolled_back` |
 | `ota.last_code` | version_code that attempt was for, or null |
-| `ota.err` | short reason for `failed` / `rolled_back`: the error names in §6, plus `boot_failed` (crashed/reset 3× before confirming) and `no_confirm` (not confirmed in 10 min) |
+| `ota.err` | short reason for `failed` / `rolled_back`: the error names in §6, plus `boot_failed` (crashed/reset 3× before confirming, or would not load), `no_confirm` (not confirmed in 10 min), `http_<code>`, `connect`, `timeout`, `interrupted` |
+| `ota.n` | install attempts started, ever (+1 when a Wi-Fi download starts or a BLE BEGIN opens a new session; not on resume). The server uses it to end a `force` retry. |
 
 Older firmware (0.1.x) sends none of this; the server treats missing `fw_code`
 as "unknown, older than any release".
@@ -148,8 +185,15 @@ PROTOCOL.md), present only when the server wants this device to update:
   for the device. `force: true` only when an admin clicked "retry" for a
   version this device rolled back or failed.
 * Device rule: install if `version_code > fw_code` and either it is not the
-  device's `blocked_code` (the last version that rolled back or failed) or
-  `force` is true. Otherwise ignore the block.
+  device's `blocked_code` or `force` is true; a version that failed
+  transiently in this boot is retried at most once an hour. Otherwise ignore
+  the block.
+* `blocked_code` is set only by **permanent** outcomes: `rolled_back`
+  (`boot_failed`, `no_confirm`) and `failed` with `bad_header`,
+  `bad_signature`, `wrong_product`, `too_large`, `hash_mismatch`. Transient
+  failures (`connect`, `timeout`, `http_<code>`, `interrupted`, `flash_error`,
+  `busy`, …) are reported but not blocked. The server suppresses the block on
+  the same rule.
 * Reply stays ≤ 1 KB.
 
 ### Download
@@ -197,6 +241,14 @@ OTA record in flash (`nvs` map key 2): `pending_code`, `pending_slot`,
    a hardware watchdog (a hang resets and counts as an attempt) and keep the BLE
    window open for the whole trial.
 
+The boot check runs right after the heap is set up, before any radio,
+sensor or task, and persists `boot_attempts` first. Panics end in a
+**reset** (esp-backtrace `custom-halt` → `software_reset`; its default would
+halt forever), so a crashing image burns its attempts. During the trial the
+RTC watchdog (30 s, system reset) is fed only by the supervisor task, so a
+wedged executor also resets. A panic *before* the boot check (inside
+`esp_hal::init`) would still loop; that code is the same in every release.
+
 **Confirm (mark `VALID`)** when all of:
 
 * uptime ≥ 60 s and the level task has produced at least one snapshot
@@ -212,6 +264,15 @@ without USB.
 **Roll back** if not confirmed within **10 minutes** of uptime (`no_confirm`), or
 after 3 boots without confirming (`boot_failed`). Rollback = mark `INVALID`,
 reset.
+
+Timing: the reporter's first check-in is 5 s after boot, it checks in as soon
+as Wi-Fi gets an IP during a trial, and its retry backoff is capped at 60 s
+during a trial (5 min otherwise), so a trial image gets roughly ten tries to
+reach the server inside the 10-minute window.
+
+A phone's CONFIRM is **latched**: it is answered `86 00` at once (also before
+uptime 60 s) and the image becomes valid as soon as the alive check passes.
+A stranger's CONFIRM therefore cannot keep an image that fails the alive check.
 
 No-Wi-Fi cases:
 
@@ -234,11 +295,15 @@ New GATT service next to the existing tank service, same UUID base:
 |---|---|---|---|
 | `7a1e0010-5a7e-4a6b-9b0e-2b4c6d8e0f10` | OTA service | | |
 | `7a1e0011-…` | control | write, notify | commands and responses (binary, below) |
-| `7a1e0012-…` | data | write without response | `[u32 offset LE][payload]`, payload ≤ 240 bytes |
+| `7a1e0012-…` | data | write without response | `[u32 offset LE][payload]`, payload 1..240 bytes, any length (last one short) |
 | `7a1e0013-…` | info | read, notify | JSON ≤ 200 bytes (below) |
 
 (`…` = `-5a7e-4a6b-9b0e-2b4c6d8e0f10`.) The phone subscribes to control and info
-notifications before writing anything.
+notifications before writing anything. The service is appended after the tank
+service, so the tank service's handles are unchanged. trouble-host 0.7 has no
+Service Changed characteristic, so a phone that cached the 0.1.x table may not
+see `7a1e0010` until Bluetooth is toggled or the device is forgotten (once,
+after the USB flash).
 
 ### Info JSON
 
@@ -267,11 +332,14 @@ the server knows (`device_id`). Notified on every state change and about every
 | Bytes | Meaning |
 |---|---|
 | `81` `status` `u32 next_offset` `u16 window` | BEGIN result. `next_offset` > 0 means resume. `window` = max unacknowledged bytes in flight. |
-| `82` `u32 acked_offset` | ACK: everything below `acked_offset` is in flash. Sent at least every `window/2` bytes and at end of file. |
+| `82` `u32 acked_offset` | ACK: everything below `acked_offset` is accepted into the session (and survives a disconnect). Sent every 1 KB and at end of file. `window` is 2048 today. |
 | `83` `status` `u32 expected_offset` | error. `bad_offset` (7) is recoverable: resend from `expected_offset`. Any other status ends the session. |
 | `84` `status` | FINISH result. 0 = verified and activated; the device reboots ~1 s later. |
 | `85` `status` | ABORT result |
-| `86` `status` | CONFIRM result (`not_pending` if the image was already valid) |
+| `86` `status` | CONFIRM result: `ok` (latched, §5), `not_pending` (13) if the image is already valid |
+
+Data writes with an offset below the expected one are ignored (duplicates);
+above it the device answers `83 07 expected`.
 
 ### Flow
 
@@ -328,10 +396,13 @@ No pairing or device secret for OTA in v1. Reasons:
   OTA alone would not change the board's exposure. BLE authorization
   (LE Secure Connections pairing with a passkey, or a per-device secret issued
   by the server) should be done for the **whole** GATT table as a separate
-  piece of work.
+  piece of work. All OTA writes already pass through one hook,
+  `ble::authorized()`, for that.
 
 Worst case for a hostile phone: it installs the latest genuine release early,
-or starts and aborts transfers (flash wear in the inactive slot only).
+starts and aborts transfers (flash wear in the inactive slot only; ABORT only
+drops a BLE session, never a Wi-Fi download or otadata), or sends CONFIRM,
+which cannot keep an image that fails the alive check.
 
 ## 7. What each side builds
 
@@ -355,11 +426,103 @@ last-reported `fw`/`ota` state.
 server), "Update available" → download → BLE transfer with progress →
 reconnect → CONFIRM → done / failed. Keep the UI modest.
 
-## 8. Open points for review
+## 8. Decisions from review
 
-* Server: route names for the mobile endpoints are yours; tell us what you pick.
-* Server: is any HTTP status a good enough "server reached" proof for the
-  confirm rule, or do you want 2xx only? (Firmware proposes any status, so a
-  pending-approval device does not roll back.)
-* iOS: 240-byte payloads assume ATT MTU ≥ 247; with a smaller MTU use
-  `maximumWriteValueLength(for: .withoutResponse) - 4`.
+* Any HTTP status from the server counts as "reached" (server agreed).
+* Mobile API (server's choice, see farm_management `docs/mobile_api.md`):
+  `device.firmware` block, `GET /firmware_releases/latest?device_id=&fw_code=`,
+  `GET /firmware_releases/:id/download`, `POST /devices/:id/firmware_retry`.
+  Device download route: `GET <base>/firmware/<id>/download` (the `path` is opaque).
+* Payload length: `min(240, maximumWriteValueLength(.withoutResponse) - 4)`.
+* `ota.n` added for the server's force/retry logic.
+
+## 9. Releasing a new version
+
+On the Mac, in the warren-well checkout:
+
+1. Bump `version` in the root `Cargo.toml` (`x.y.z`, each part < 1000; the
+   version_code must go up). Commit.
+2. Build for the real hardware and convert to an app image:
+   ```sh
+   cargo build --release --no-default-features
+   mkdir -p dist
+   espflash save-image --chip esp32c6 \
+     target/riscv32imac-unknown-none-elf/release/water_meter dist/water_meter-X.Y.Z.bin
+   ```
+3. Sign (reads `~/.config/warren-well/ota-signing-key`):
+   ```sh
+   tools/ota-tool.sh sign dist/water_meter-X.Y.Z.bin -o dist/warren-well-tank-X.Y.Z.wwota
+   tools/ota-tool.sh inspect dist/warren-well-tank-X.Y.Z.wwota   # must say "signature ok"
+   ```
+4. Upload the `.wwota` in farm_management (Firmware page, or
+   `bin/rails firmware:upload FILE=… PUBLISH=1`), then publish it.
+5. **Wi-Fi path:** every enabled board picks it up at its next check-in
+   (≤ report interval, 5 min by default), downloads it (~10-30 s), reboots,
+   reports `img: pending`, then `valid` within a minute or two. On failure the
+   board stays on (or returns to) the old version and reports
+   `last: failed|rolled_back` with `err`; Retry on the device page sends
+   `force`.
+6. **BLE path:** in Barnacle open the device, "Update over Bluetooth"; it
+   downloads the same file, streams it (~1-2 min), waits for the reboot,
+   reconnects and confirms.
+
+The signing key: `~/.config/warren-well/ota-signing-key` (32-byte seed as
+hex, mode 0600, directory 0700). Never commit it, paste it, or put it on the
+bus. **Back it up** now as a secure note in a password manager (open the file
+locally and copy its one line; never into a chat, ticket or shared terminal
+log). If it is lost, new releases cannot be signed for boards in the
+field; recovering needs a USB flash of a firmware with a new public key.
+To rotate: `WW_OTA_KEY_FILE=… tools/ota-tool.sh keygen --pub-dir keys/next`,
+ship a release that trusts both keys (`TRUSTED_KEYS` in `src/app/ota.rs`),
+then sign with the new one.
+
+## 10. One-time USB flash to the OTA layout
+
+The board currently runs 0.1.x with espflash's default table (one big
+`factory` app at 0x10000). Once, over USB (board on `/dev/cu.usbmodem2101`,
+espflash 4.6.0):
+
+```sh
+cd ~/Development/Projects/warren-well     # on the merged branch with this work
+cargo build --release --no-default-features
+espflash flash --chip esp32c6 --port /dev/cu.usbmodem2101 \
+  --partition-table partitions.csv --flash-size 16mb --erase-parts otadata \
+  --monitor target/riscv32imac-unknown-none-elf/release/water_meter
+```
+
+(`espflash.toml` already names the partition table and flash size, so plain
+`cargo run --release --no-default-features` does the same; the runner adds
+`--erase-parts otadata`.)
+
+What happens:
+
+* espflash writes the bootloader (same one as before), the new partition table
+  at 0x8000, and the app into `ota_0` at 0x20000, and erases otadata
+  (0x10000-0x11fff, which held the start of the old app).
+* **NVS is kept**: `nvs` stays at 0x9000, 24 KB, and espflash does not touch
+  it, so Wi-Fi credentials, server URL, token and calibration survive. Do
+  **not** pass `--erase-all` (that wipes them; the board would need BLE
+  provisioning again and re-enrolment on the server).
+* First boot logs `ota: fw 0.2.0 (2000) in slot 0 … -> InitOtadata` (or
+  `MarkValid`), and the board reports `fw_code: 2000`, `ota.img: valid`.
+* iPhones that saw the board before may need Bluetooth toggled once to see the
+  new OTA service (§6).
+
+From then on, USB flashing for development (`cargo run`) still works: it writes
+`ota_0` and erases otadata, so the board boots what was just flashed.
+
+## 11. Risks and things to check on the bench
+
+* **Not exercised on hardware yet.** First real check: flash 0.2.0 over USB,
+  then publish a 0.2.1 and watch the serial log through download, reboot,
+  trial, confirm. Then a deliberately bad 0.2.2 (e.g. `panic!()` after boot)
+  to see the three-boot rollback, and one that never reaches the server
+  (wrong API path compiled in) for the 10-minute rollback.
+* Bootloader behaviour is taken from ESP-IDF source (§1), not observed.
+* Flash erases (4 KB, ~45 ms each, interrupts off) run while Wi-Fi/BLE are
+  active; a download or transfer may slow down but should not drop links.
+  BLE window 2 KB keeps in-flight packets under trouble-host's 16-packet pool.
+* BLE while Wi-Fi is down or unconfigured relies on the existing coexistence
+  workaround (README quirks); not re-verified on the PWM branch.
+* A confirmed image whose Wi-Fi is broken can only be replaced over BLE.
+* Battery: `ota::power_ok()` always says yes until voltage telemetry exists.

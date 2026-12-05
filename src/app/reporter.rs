@@ -4,7 +4,9 @@
 //! * POSTs level reports (`POST /tank_readings`), queued while offline and
 //!   replayed byte-for-byte so the server can deduplicate on `(device, boot_id, seq)`,
 //! * applies `server_time` and the versioned `config` block from replies,
-//! * handles 403 pending approval (wait), 401 (three in a row → re-enrol), 429.
+//! * handles 403 pending approval (wait), 401 (three in a row → re-enrol), 429,
+//! * installs a `firmware` offer from a reply (docs/OTA.md §4) and tells the
+//!   OTA supervisor whenever the server answered.
 
 use core::sync::atomic::Ordering;
 
@@ -18,18 +20,24 @@ use log::{info, warn};
 use reqwless::client::HttpClient;
 use reqwless::headers::ContentType;
 use reqwless::request::{Method, RequestBuilder};
-use tank_core::FIRMWARE_VERSION;
-use tank_core::config::{EnrolReply, EnrolRequest, ServerReply};
+use crate::app::ota::FW_VERSION as FIRMWARE_VERSION;
+use tank_core::config::{EnrolReply, EnrolRequest, FirmwareOffer, ServerReply};
+use tank_core::ota::{ErrKind, Source};
 use tank_core::payload::{LevelReport, Report};
 
+use crate::app::ota::{self, FW_CODE, Writer};
 use crate::app::state::{BOOT_ID, COMMANDS, CONFIG, Command, DEVICE_ID, DISCOVERED, EVENTS, LEVEL, NET, REDISCOVER, REPORT, REPORT_NOW, ReportError, ReportStatus, TIME_OFFSET, display_name, unix_now, uptime_s};
 use crate::mk_static;
 
-pub const REPORT_BUF: usize = 512;
+pub const REPORT_BUF: usize = 640;
 /// Newest reports kept while offline; older ones are discarded.
 const QUEUE_LEN: usize = 16;
 const RX_BUF: usize = 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest silence allowed while streaming a firmware download.
+const DOWNLOAD_STALL: Duration = Duration::from_secs(30);
+/// While a new image is on trial it must reach the server within 10 min.
+const TRIAL_BACKOFF_MAX: Duration = Duration::from_secs(60);
 const BACKOFF_MIN: Duration = Duration::from_secs(10);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
 const PENDING_RETRY: Duration = Duration::from_secs(300);
@@ -49,14 +57,15 @@ struct Exchange {
 }
 
 pub struct HttpReporter {
-    client: HttpClient<'static, TcpClient<'static, 1, 1024, 1024>, DnsSocket<'static>>,
+    client: HttpClient<'static, TcpClient<'static, 1, 1024, 4096>, DnsSocket<'static>>,
     rx: [u8; RX_BUF],
 }
 
 impl HttpReporter {
     pub fn new(stack: Stack<'static>) -> Self {
-        let tcp_state = mk_static!(TcpClientState<1, 1024, 1024>, TcpClientState::new());
-        let tcp = mk_static!(TcpClient<'static, 1, 1024, 1024>, TcpClient::new(stack, tcp_state));
+        // 4 KB receive window: firmware downloads stream through this client.
+        let tcp_state = mk_static!(TcpClientState<1, 1024, 4096>, TcpClientState::new());
+        let tcp = mk_static!(TcpClient<'static, 1, 1024, 4096>, TcpClient::new(stack, tcp_state));
         let dns = mk_static!(DnsSocket<'static>, DnsSocket::new(stack));
         Self {
             client: HttpClient::new(tcp, dns),
@@ -95,6 +104,7 @@ impl HttpReporter {
             Err(_) => return Err(ReportError::Timeout),
         };
         let code = response.status.0;
+        ota::server_reached();
         let mut text: String<RX_BUF> = String::new();
         match with_timeout(HTTP_TIMEOUT, response.body().read_to_end()).await {
             Ok(Ok(b)) => {
@@ -105,6 +115,90 @@ impl HttpReporter {
             Err(_) => return Err(ReportError::Timeout),
         }
         Ok(Exchange { code, body: text })
+    }
+}
+
+impl HttpReporter {
+    /// Download and install a firmware offer. Returns only on failure; on
+    /// success the board reboots into the new image.
+    async fn install(&mut self, base: &str, token: &str, offer: &FirmwareOffer) {
+        let code = offer.version_code;
+        ota::note_wifi_try(code).await;
+        info!("ota: server offers {:?} ({code}), {} bytes", offer.version, offer.size);
+        let mut writer = match Writer::begin(offer.size, Source::Wifi).await {
+            Ok(w) => w,
+            Err(st) => {
+                if st != tank_core::ota::Status::Busy {
+                    Writer::fail(Some(code), st.into(), 0, offer.size).await;
+                }
+                return;
+            }
+        };
+        let u = url(base, &offer.path);
+        let result = self.stream_into(&u, token, &mut writer).await;
+        let (off, len) = (writer.offset(), writer.file_len());
+        let result = match result {
+            Ok(()) => writer.finish(offer.sha256_bytes()).await.map_err(ErrKind::from),
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(()) => ota::reboot_into_new_image().await,
+            Err(e) => Writer::fail(Some(code), e, off, len).await,
+        }
+    }
+
+    async fn stream_into(&mut self, u: &str, token: &str, writer: &mut Writer) -> Result<(), ErrKind> {
+        use embedded_io_async::Read;
+        let mut auth: String<80> = String::new();
+        let _ = auth.push_str("Bearer ");
+        let _ = auth.push_str(token);
+        let headers = [("Authorization", auth.as_str()), ("Connection", "close")];
+        let handle = match with_timeout(HTTP_TIMEOUT, self.client.request(Method::GET, u)).await {
+            Ok(Ok(h)) => h,
+            Ok(Err(e)) => {
+                warn!("ota: connect to {u} failed: {e:?}");
+                return Err(ErrKind::Connect);
+            }
+            Err(_) => return Err(ErrKind::Timeout),
+        };
+        let mut handle = handle.headers(&headers);
+        let response = match with_timeout(HTTP_TIMEOUT, handle.send(&mut self.rx)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                warn!("ota: request failed: {e:?}");
+                return Err(ErrKind::Connect);
+            }
+            Err(_) => return Err(ErrKind::Timeout),
+        };
+        ota::server_reached();
+        let status = response.status.0;
+        if status != 200 {
+            return Err(ErrKind::Http(status));
+        }
+        if response.content_length.is_some_and(|l| l != writer.file_len() as usize) {
+            warn!("ota: Content-Length {:?} != offered size {}", response.content_length, writer.file_len());
+            return Err(tank_core::ota::Status::TooLarge.into());
+        }
+        let mut reader = response.body().reader();
+        let mut buf = [0u8; 1024];
+        let mut next_log = 0u32;
+        while writer.offset() < writer.file_len() {
+            let n = match with_timeout(DOWNLOAD_STALL, reader.read(&mut buf)).await {
+                Ok(Ok(0)) => return Err(ErrKind::Interrupted),
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => {
+                    warn!("ota: download broke at {}: {e:?}", writer.offset());
+                    return Err(ErrKind::Interrupted);
+                }
+                Err(_) => return Err(ErrKind::Timeout),
+            };
+            writer.push(&buf[..n]).map_err(ErrKind::from)?;
+            if writer.offset() >= next_log {
+                info!("ota: {} / {} bytes", writer.offset(), writer.file_len());
+                next_log += 128 * 1024;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -142,7 +236,12 @@ async fn apply_reply(reply: &ServerReply) {
     }
 }
 
-fn build_report(seq: u32, event: Option<tank_core::level::Event>, device_id: &str) -> Option<Body> {
+fn build_report(
+    seq: u32,
+    event: Option<tank_core::level::Event>,
+    device_id: &str,
+    ota_block: tank_core::ota::OtaReport,
+) -> Option<Body> {
     let snapshot = LEVEL.try_get().unwrap_or_default();
     let net = NET.try_get().unwrap_or_default();
     let sampled_at = unix_now().map(|now| now - (uptime_s() - snapshot.uptime_s));
@@ -151,6 +250,8 @@ fn build_report(seq: u32, event: Option<tank_core::level::Event>, device_id: &st
         boot_id: BOOT_ID.load(Ordering::Relaxed),
         seq,
         fw: FIRMWARE_VERSION,
+        fw_code: FW_CODE,
+        ota: ota_block,
         uptime_s: uptime_s(),
         rssi: net.rssi,
         level: LevelReport::from_level(snapshot.level, snapshot.state, event),
@@ -178,8 +279,10 @@ async fn enrol(http: &mut HttpReporter, base: &str) -> Result<(), (ReportError, 
         hw: HARDWARE,
         simulated: cfg!(feature = "sim-sensor"),
         boot_id: BOOT_ID.load(Ordering::Relaxed),
+        fw_code: FW_CODE,
+        ota: ota::report_block().await,
     };
-    let body = serde_json_core::to_string::<_, 256>(&req).map_err(|_| (ReportError::EnrolFailed, None))?;
+    let body = serde_json_core::to_string::<_, 400>(&req).map_err(|_| (ReportError::EnrolFailed, None))?;
     let u = url(base, "/devices/enroll");
     info!("enrol: requesting token from {u}");
     let ex = http.post_json(&u, None, &body).await.map_err(|e| (e, None))?;
@@ -217,7 +320,8 @@ async fn enrol(http: &mut HttpReporter, base: &str) -> Result<(), (ReportError, 
 
 /// Outcome of posting one queued report.
 enum Posted {
-    Ok,
+    /// Stored; the reply may offer a firmware update.
+    Ok(Option<FirmwareOffer>),
     /// Drop the report, it will never be accepted.
     Drop(u16),
     /// Keep the report; wait `Duration` before trying again.
@@ -237,7 +341,7 @@ async fn post_report(http: &mut HttpReporter, base: &str, token: &str, body: &st
                         ServerReply::default()
                     });
                 apply_reply(&reply).await;
-                Posted::Ok
+                Posted::Ok(reply.firmware)
             }
             401 => {
                 warn!("report: unauthorized: {}", ex.body);
@@ -305,7 +409,7 @@ pub async fn reporter_task(mut http: HttpReporter) -> ! {
         if new_report {
             seq = seq.wrapping_add(1);
             let device_id = DEVICE_ID.lock().await.clone();
-            if let Some(body) = build_report(seq, event, &device_id) {
+            if let Some(body) = build_report(seq, event, &device_id, ota::report_block().await) {
                 if queue.is_full() {
                     let _ = queue.pop_front();
                     warn!("reporter: queue full, dropping oldest report");
@@ -368,7 +472,7 @@ pub async fn reporter_task(mut http: HttpReporter) -> ! {
                         REDISCOVER.signal(());
                     }
                     let wait = hint.unwrap_or(backoff);
-                    backoff = (backoff * 2).min(BACKOFF_MAX);
+                    backoff = (backoff * 2).min(backoff_max());
                     warn!("enrol failed ({e:?}); retry in {} s", wait.as_secs());
                     retry_at = Some(Instant::now() + wait);
                     continue;
@@ -379,9 +483,13 @@ pub async fn reporter_task(mut http: HttpReporter) -> ! {
         };
 
         // Drain the queue oldest-first until something asks us to wait.
+        let mut offer: Option<FirmwareOffer> = None;
         while let Some(body) = queue.front() {
             match post_report(&mut http, &base, &token, body, backoff).await {
-                Posted::Ok => {
+                Posted::Ok(o) => {
+                    if o.is_some() {
+                        offer = o;
+                    }
                     info!("report sent ({} B) -> ok", body.len());
                     queue.pop_front();
                     status.sent = status.sent.wrapping_add(1);
@@ -410,7 +518,7 @@ pub async fn reporter_task(mut http: HttpReporter) -> ! {
                             break;
                         }
                     } else if matches!(e, ReportError::Connect | ReportError::Timeout | ReportError::ServerError(_)) {
-                        backoff = (backoff * 2).min(BACKOFF_MAX);
+                        backoff = (backoff * 2).min(backoff_max());
                         if discovered && e != ReportError::ServerError(0) {
                             // The address came from mDNS; the server may have moved.
                             REDISCOVER.signal(());
@@ -424,5 +532,17 @@ pub async fn reporter_task(mut http: HttpReporter) -> ! {
         }
         status.queued = queue.len() as u8;
         publish.send(status);
+
+        if let Some(o) = offer
+            && ota::wants_offer(o.version_code, o.force).await
+        {
+            http.install(&base, &token, &o).await;
+        }
     }
+}
+
+/// Retry backoff cap; short while a new image is on trial so it reaches the
+/// server well inside its confirm deadline.
+fn backoff_max() -> Duration {
+    if ota::on_trial() { TRIAL_BACKOFF_MAX } else { BACKOFF_MAX }
 }

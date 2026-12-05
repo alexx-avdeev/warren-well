@@ -18,16 +18,30 @@
 //!
 //! Writes to 1-6 change the in-memory config immediately; command 1 persists
 //! them and reconnects WiFi.
+//!
+//! OTA service `7a1e0010-…` (docs/OTA.md §6), appended after the tank service
+//! so the tank service's handles never move:
+//!
+//! | UUID …   | type        | access                 | content |
+//! |----------|-------------|------------------------|---------|
+//! | …0011    | bytes ≤40   | write, notify          | control: commands / responses |
+//! | …0012    | bytes ≤244  | write without response | data: `u32 offset LE` + payload |
+//! | …0013    | utf8 ≤180   | read, notify           | info JSON |
+//!
+//! No pairing in v1: releases are signed and must be newer than the running
+//! firmware. Every OTA write goes through [`authorized`], the hook for adding
+//! pairing / a device secret to the whole GATT table later.
 
 use bt_hci::controller::ExternalController;
 use embassy_futures::join::join;
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_time::{Duration, Instant, Timer};
 use esp_radio::ble::controller::BleConnector;
 use heapless::String;
 use log::{info, warn};
 use trouble_host::prelude::*;
 
+use crate::app::ota;
 use crate::app::state::{BLE_WINDOW, COMMANDS, CONFIG, Command, LEVEL, NET, display_name};
 
 pub type Controller = ExternalController<BleConnector<'static>, 1>;
@@ -43,6 +57,23 @@ const SERVICE_UUID_LE: [u8; 16] = [
 #[gatt_server]
 struct Server {
     tank: TankService,
+    ota: OtaService,
+}
+
+#[gatt_service(uuid = "7a1e0010-5a7e-4a6b-9b0e-2b4c6d8e0f10")]
+struct OtaService {
+    #[characteristic(uuid = "7a1e0011-5a7e-4a6b-9b0e-2b4c6d8e0f10", write, notify)]
+    control: heapless::Vec<u8, 40>,
+    #[characteristic(uuid = "7a1e0012-5a7e-4a6b-9b0e-2b4c6d8e0f10", write_without_response)]
+    data: heapless::Vec<u8, 244>,
+    #[characteristic(uuid = "7a1e0013-5a7e-4a6b-9b0e-2b4c6d8e0f10", read, notify)]
+    info: String<{ tank_core::ota::INFO_MAX }>,
+}
+
+/// Authorization hook for OTA writes. v1 accepts every central (see the
+/// module docs); pairing or a server-issued device secret goes here.
+fn authorized(_conn: &GattConnection<'_, '_, DefaultPacketPool>) -> bool {
+    true
 }
 
 #[gatt_service(uuid = "7a1e0001-5a7e-4a6b-9b0e-2b4c6d8e0f10")]
@@ -107,8 +138,9 @@ async fn window_open(deadline: &mut Instant) -> bool {
     if Instant::now() < *deadline {
         return true;
     }
-    // Stay discoverable while unprovisioned.
-    if CONFIG.lock().await.wifi_ssid.is_empty() {
+    // Stay discoverable while unprovisioned, and while a new image is on
+    // trial so the phone that installed it can come back and confirm it.
+    if CONFIG.lock().await.wifi_ssid.is_empty() || ota::on_trial() {
         return true;
     }
     false
@@ -159,8 +191,8 @@ async fn advertise_loop<C: trouble_host::Controller>(
         );
         let until = Timer::at(deadline);
         let acceptor = match select(adv, async {
-            // While unprovisioned the deadline is irrelevant; park this branch.
-            if CONFIG.lock().await.wifi_ssid.is_empty() {
+            // While unprovisioned or on trial the deadline is irrelevant; park this branch.
+            if CONFIG.lock().await.wifi_ssid.is_empty() || ota::on_trial() {
                 core::future::pending::<()>().await;
             }
             until.await;
@@ -208,29 +240,82 @@ async fn gatt_session(server: &Server<'_>, conn: &GattConnection<'_, '_, Default
         let _ = server.set(&svc.intervals, &encode_intervals(&cfg));
     }
     let _ = server.set(&svc.status, &status_json().await);
+    let osvc = &server.ota;
+    ota::ble_expire().await;
+    let _ = server.set(&osvc.info, &ota::info_json().await);
     let mut level_rx = LEVEL.receiver().unwrap();
 
     loop {
-        match select(conn.next(), level_rx.changed()).await {
-            Either::Second(_) => {
+        match select4(conn.next(), level_rx.changed(), ota::INFO_CHANGED.wait(), Timer::after_secs(60)).await {
+            Either4::Second(_) => {
                 let s = status_json().await;
                 let _ = server.set(&svc.status, &s);
                 let _ = svc.status.notify(conn, &s, true).await;
             }
-            Either::First(GattConnectionEvent::Disconnected { reason }) => {
+            Either4::Third(()) => {
+                let s = ota::info_json().await;
+                let _ = server.set(&osvc.info, &s);
+                let _ = osvc.info.notify(conn, &s, true).await;
+            }
+            Either4::Fourth(()) => ota::ble_expire().await,
+            Either4::First(GattConnectionEvent::Disconnected { reason }) => {
                 info!("ble: disconnected: {reason:?}");
+                ota::ble_disconnected().await;
                 return;
             }
-            Either::First(GattConnectionEvent::Gatt { event }) => {
+            Either4::First(GattConnectionEvent::Gatt { event }) => {
+                // OTA writes: answer the ATT write first, then do the work
+                // (FINISH verifies the whole slot) and notify the result.
+                let mut ota_write: Option<(bool, heapless::Vec<u8, 244>)> = None;
                 if let GattEvent::Write(w) = &event {
-                    handle_write(svc, w).await;
+                    let h = w.handle();
+                    if (h == osvc.control.handle || h == osvc.data.handle) && authorized(conn) {
+                        let mut v = heapless::Vec::new();
+                        w.with_data(|_, d| {
+                            let _ = v.extend_from_slice(&d[..d.len().min(244)]);
+                        });
+                        ota_write = Some((h == osvc.control.handle, v));
+                    } else {
+                        handle_write(svc, w).await;
+                    }
                 }
                 match event.accept() {
                     Ok(reply) => reply.send().await,
                     Err(e) => warn!("ble: reply error: {e:?}"),
                 }
+                if let Some((is_control, data)) = ota_write
+                    && let Some((reply, reboot)) = ota_command(is_control, &data).await
+                {
+                    let _ = osvc.control.notify_raw(conn, &reply, false).await;
+                    if reboot {
+                        let s = ota::info_json().await;
+                        let _ = osvc.info.notify(conn, &s, true).await;
+                        ota::reboot_into_new_image().await;
+                    }
+                }
             }
-            Either::First(_) => {}
+            Either4::First(_) => {}
+        }
+    }
+}
+
+/// Run one OTA control command or data write. Returns the control
+/// notification to send, and whether to reboot afterwards.
+async fn ota_command(is_control: bool, data: &[u8]) -> Option<(ota::Reply, bool)> {
+    if !is_control {
+        return ota::ble_data(data).await.map(|r| (r, false));
+    }
+    match data.first()? {
+        0x01 => Some((ota::ble_begin(data).await, false)),
+        0x02 => {
+            let (r, after) = ota::ble_finish().await;
+            Some((r, matches!(after, ota::After::Reboot)))
+        }
+        0x03 => Some((ota::ble_abort().await, false)),
+        0x04 => Some((ota::ble_confirm_cmd().await, false)),
+        other => {
+            warn!("ble: unknown OTA command {other:#04x}");
+            None
         }
     }
 }

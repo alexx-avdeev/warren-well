@@ -209,6 +209,40 @@ pub struct ServerReply {
     /// Unix seconds; lets the device timestamp future reports.
     pub server_time: Option<u64>,
     pub config: Option<ServerConfig>,
+    /// A newer release the server wants this device to install (docs/OTA.md §4).
+    pub firmware: Option<FirmwareOffer>,
+}
+
+/// `firmware` block of a report reply.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct FirmwareOffer {
+    pub version: Option<String<16>>,
+    pub version_code: u32,
+    /// Bytes of the whole `.wwota` file.
+    pub size: u32,
+    /// Hex SHA-256 of the whole `.wwota` file.
+    pub sha256: String<64>,
+    /// Appended to the API base, never parsed.
+    pub path: String<96>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+impl FirmwareOffer {
+    /// `sha256` as bytes, if it is 64 hex chars.
+    pub fn sha256_bytes(&self) -> Option<[u8; 32]> {
+        let b = self.sha256.as_bytes();
+        if b.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for (i, o) in out.iter_mut().enumerate() {
+            let hi = (b[2 * i] as char).to_digit(16)?;
+            let lo = (b[2 * i + 1] as char).to_digit(16)?;
+            *o = (hi << 4 | lo) as u8;
+        }
+        Some(out)
+    }
 }
 
 /// Config pushed by the server. Mirrors [`ConfigPatch`] minus credentials,
@@ -268,6 +302,8 @@ pub struct EnrolRequest<'a> {
     pub hw: &'a str,
     pub simulated: bool,
     pub boot_id: u32,
+    pub fw_code: u32,
+    pub ota: crate::ota::OtaReport,
 }
 
 /// Reply to an enrolment: a (pending) token and how long to wait.
@@ -281,6 +317,25 @@ pub struct EnrolReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_with_firmware_offer() {
+        let body = r#"{"server_time":1793465974,"config":{"config_version":7,"name":"hutch-1"},
+            "firmware":{"version":"0.3.0","version_code":3000,"size":1400256,
+            "sha256":"ce7f276ab7a98b71c9f3b208e6f0e7fde35b9bfbd29097ff5d423032a84ae7fb",
+            "path":"/firmware/12/download","force":false}}"#;
+        let (r, _) = serde_json_core::from_str::<ServerReply>(body).unwrap();
+        let fw = r.firmware.unwrap();
+        assert_eq!((fw.version_code, fw.size, fw.force), (3000, 1_400_256, false));
+        assert_eq!(fw.path.as_str(), "/firmware/12/download");
+        assert_eq!(fw.sha256_bytes().unwrap()[..2], [0xce, 0x7f]);
+        // force is optional; no firmware block parses as None.
+        let (r, _) = serde_json_core::from_str::<ServerReply>(r#"{"firmware":{"version_code":1,"size":2,"sha256":"x","path":"/p"}}"#).unwrap();
+        let fw = r.firmware.unwrap();
+        assert!(!fw.force && fw.sha256_bytes().is_none());
+        let (r, _) = serde_json_core::from_str::<ServerReply>(r#"{"server_time":1}"#).unwrap();
+        assert!(r.firmware.is_none());
+    }
 
     #[test]
     fn api_base_strips_legacy_suffix() {

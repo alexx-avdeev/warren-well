@@ -34,7 +34,7 @@ docs/               architecture proposal
 | Reporter | done: HTTP POST per [`docs/PROTOCOL.md`](docs/PROTOCOL.md), offline queue with byte-identical retries, server config + time applied from the reply; verified against the real Rails endpoint |
 | Enrolment | done: zero-touch — device requests a token from the server, admin approves in the farm app; 403/401 handling, self re-enrol |
 | mDNS | implemented: answers `tank-xxxx.local`, advertises the web UI as `_http._tcp`, finds the farm app via `_farmos._tcp` when no server URL is set (see below); verified on hardware against the farm app: configured URL, discovery, server outage and recovery |
-| OTA | not started (partition table still single `factory` app) |
+| OTA | implemented, **not yet tested on hardware**: A/B slots (`partitions.csv`), Ed25519-signed `.wwota` releases, Wi-Fi download offered by the server on check-in, BLE transfer from Barnacle, app-driven rollback. Design, release steps and the one-time USB flash: [`docs/OTA.md`](docs/OTA.md) |
 
 ## Screenshots
 
@@ -75,9 +75,15 @@ Toolchain: rustup stable (≥1.95), target `riscv32imac-unknown-none-elf`,
 cargo build --release                      # simulated sensor
 cargo build --release --no-default-features  # real PWM module: trigger GPIO5, echo GPIO4
 cargo run --release                        # flash + monitor (espflash)
-cargo test -p tank-core --target x86_64-unknown-linux-gnu \
+cargo test -p tank-core --target "$(rustc -vV | sed -n 's/^host: //p')" \
   --config 'unstable.build-std=["std","panic_abort"]'   # host unit tests
+tools/ota-tool.sh inspect dist/x.wwota     # OTA release tool (sign / inspect)
 ```
+
+Flashing uses `partitions.csv` (via `espflash.toml`) and erases `otadata`, so
+the board boots the image just flashed into `ota_0`. Moving a board from the
+old single-`factory` layout: see [docs/OTA.md §10](docs/OTA.md#10-one-time-usb-flash-to-the-ota-layout);
+the stored config survives.
 
 Build-time defaults for a freshly erased board (only used when flash holds no
 config): `WIFI_SSID`, `WIFI_PASSWORD`, `API_URL` (API base, e.g. `http://10.10.1.16:4000/api/v1`; leave unset to discover the server via mDNS), `API_TOKEN` (optional; normally the device enrols itself) environment variables.
@@ -157,12 +163,24 @@ boot, on button press, and permanently while no WiFi SSID is set.
 | `…0008` | utf8 JSON ≤160 | R/notify | live status |
 | `…0009` | u8 | W | 1 save+apply, 2 reboot, 3 calibrate full, 4 calibrate empty, 5 factory reset, 6 test report, 7 re-enrol |
 
+### OTA service `7a1e0010-5a7e-4a6b-9b0e-2b4c6d8e0f10`
+
+Protocol (commands, responses, flow control, resume) in
+[docs/OTA.md §6](docs/OTA.md#6-ble-ota-protocol). Stays advertised while a new
+image is on trial.
+
+| UUID suffix | type | access | content |
+|---|---|---|---|
+| `…0011` | bytes ≤40 | W/notify | control: `01` BEGIN, `02` FINISH, `03` ABORT, `04` CONFIRM; responses `81`-`86` |
+| `…0012` | bytes ≤244 | W no response | data: `u32 offset LE` + payload |
+| `…0013` | utf8 JSON ≤180 | R/notify | `{"id","fw","code","img","ota","off","len","last","lc","err"}` |
+
 ## HTTP API (port 80)
 
 | Method | Path | Body / result |
 |---|---|---|
 | GET | `/` | single-page UI |
-| GET | `/api/status` | live level, state, network, server in use (`server_url`, `server_source` = `config`/`mdns`/`none`, `mdns_name`) |
+| GET | `/api/status` | live level, state, network, server in use (`server_url`, `server_source` = `config`/`mdns`/`none`, `mdns_name`), firmware (`fw`, `fw_code`, `ota` block as in reports) |
 | GET | `/api/config` | config with secrets masked |
 | POST | `/api/config` | partial JSON (`ConfigPatch`), persists, reconnects WiFi if credentials changed |
 | POST | `/api/command` | `{"command":"reboot\|calibrate_full\|calibrate_empty\|factory_reset\|test_report\|ble\|enroll\|save\|save_reconnect"}` |
@@ -211,7 +229,8 @@ See [`docs/PROTOCOL.md`](docs/PROTOCOL.md) for the full request/response
 contract. A report looks like:
 
 ```json
-{"device_id":"f0f5bd0bece4","boot_id":1810345540,"seq":3,"fw":"0.1.0","uptime_s":46,"rssi":-79,
+{"device_id":"f0f5bd0bece4","boot_id":1810345540,"seq":3,"fw":"0.2.0","fw_code":2000,
+ "ota":{"slot":0,"img":"valid","last":"none","last_code":null,"err":null,"n":0},"uptime_s":46,"rssi":-79,
  "level":{"distance_mm":196,"depth_mm":444,"percent":75.9,"litres":133.2,"state":"ok","event":null},
  "sampled_at_uptime_s":41,"sampled_at":1793465985}
 ```

@@ -358,10 +358,8 @@ ota_1,    app,  ota_1,   0x420000, 0x400000
 storage,  data, 0x40,    0x820000, 0x10000
 ```
 
-OTA flow (phase 4): Rails serves the image (Active Storage), reply includes
-`fw_url` + sha256; device streams it into the inactive slot with `reqwless`,
-verifies, marks slot via `esp-bootloader-esp-idf::ota`, reboots, confirms
-after first successful report (rollback otherwise).
+Implemented as designed in [`OTA.md`](OTA.md) (2026-12-05): no `storage`
+partition, signed releases, Wi-Fi and BLE delivery, app-driven rollback.
 
 ## 9. Decisions and remaining questions
 
@@ -412,6 +410,6 @@ Still open (none block phase 1):
 | 1 ◐ | `level` module: PWM echo decoder, median filter, mm/%/litres in the log — done against a **simulator**; PWM-module driver written, real-sensor run pending | sensor wiring, mounting, noise |
 | 2 ◐ | WiFi STA ✅, state machine + events ✅, reporter builds the JSON ✅ but **logs instead of POSTing**; config-from-reply, offline queue, battery ADC pending | transport, auth, alerts, power draw measured |
 | 3 ✅ | BLE provisioning service with calibrate commands; local web UI (no pairing / no HTTP auth yet) | management |
-| 4 | OTA partitions + update flow | field maintainability |
+| 4 ◐ | OTA partitions + update flow: implemented (Wi-Fi + BLE, signed, rollback), see `docs/OTA.md`; hardware test pending | field maintainability |
 | 5 | (as needed) light/deep sleep if phase 2 current is too high, DS18B20 + I2C sensors, MQTT reporter, SoftAP portal, TLS | scale |
 | B ✅ | mDNS: `tank-xxxx.local` + `_http._tcp` responder, `_farmos._tcp` browser for server discovery — verified on hardware against the farm app (2026-11-03) | zero-config |

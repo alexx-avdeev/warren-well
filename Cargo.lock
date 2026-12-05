@@ -2759,7 +2759,7 @@ dependencies = [
 
 [[package]]
 name = "water_meter"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bt-hci",
  "critical-section",
@@ -2789,6 +2789,7 @@ dependencies = [
  "sequential-storage",
  "serde",
  "serde-json-core 0.7.0",
+ "sha2 0.10.9",
  "smoltcp 0.14.0",
  "static_cell",
  "tank-core",
