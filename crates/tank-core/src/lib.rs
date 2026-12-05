@@ -9,7 +9,8 @@
 pub mod config;
 pub mod level;
 pub mod mdns;
+pub mod ota;
 pub mod payload;
 
-/// Firmware version reported to the server and shown in the UIs.
-pub const FIRMWARE_VERSION: &str = env!("CARGO_PKG_VERSION");
+// The firmware version comes from the firmware crate's Cargo.toml
+// (`app::ota::FW_VERSION` / `FW_CODE`), not from this crate's.

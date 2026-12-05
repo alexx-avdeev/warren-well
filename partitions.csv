@@ -1,0 +1,9 @@
+# OTA layout for the 16 MB ESP32-C6 board (docs/OTA.md §1).
+# nvs keeps the offset and size of espflash's default table, so moving to
+# this layout keeps the stored config (Wi-Fi, server URL, token, calibration).
+# Name,   Type, SubType, Offset,   Size
+nvs,      data, nvs,     0x9000,   0x6000
+phy_init, data, phy,     0xf000,   0x1000
+otadata,  data, ota,     0x10000,  0x2000
+ota_0,    app,  ota_0,   0x20000,  0x400000
+ota_1,    app,  ota_1,   0x420000, 0x400000

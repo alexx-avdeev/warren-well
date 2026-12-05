@@ -120,7 +120,10 @@ Connection: close
 | `battery.volts` | f32 | Reserved, not sent yet. |
 | `sensors` | object | Reserved for extra sensors, stored as JSON. |
 
-Unknown keys are ignored by the server. Body stays under 512 bytes.
+| `fw_code` | u32 | version_code of the running firmware (`major*1e6 + minor*1e3 + patch`). Since 0.2.0; also in enrolment. |
+| `ota` | object | `{slot, img, last, last_code, err, n}`, see [`OTA.md`](OTA.md) §3. Since 0.2.0; also in enrolment. |
+
+Unknown keys are ignored by the server. Body stays under 640 bytes (512 before 0.2.0).
 
 ## Response
 
@@ -156,7 +159,10 @@ Body of 200/201, `Content-Length` set, no chunking, no gzip, ≤ 1 KB:
   device applies the block only when the version differs from the last one it
   applied, then persists it to flash. Never contains WiFi credentials, the
   URL or the token.
-* `firmware: {...}` is reserved for OTA and not sent yet.
+* `firmware: {...}`: a release the device should install (OTA, see
+  [`OTA.md`](OTA.md) §4): `version`, `version_code`, `size`, `sha256` (whole
+  file), `path` (appended to the base; device downloads it with its token),
+  `force`.
 * A reply that fails to parse is treated as success (the 2xx is what counts).
 
 ## Manual enrolment (fallback)

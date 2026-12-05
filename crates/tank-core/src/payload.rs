@@ -4,6 +4,7 @@ use heapless::String;
 use serde::Serialize;
 
 use crate::level::{Event, Level, LevelState};
+use crate::ota::OtaReport;
 
 /// One report. Serialised with `serde-json-core`; floats are printed with
 /// full precision which is fine for a few hundred bytes every 5 minutes.
@@ -15,6 +16,9 @@ pub struct Report<'a> {
     pub boot_id: u32,
     pub seq: u32,
     pub fw: &'a str,
+    /// version_code of the running firmware (docs/OTA.md §3).
+    pub fw_code: u32,
+    pub ota: OtaReport,
     pub uptime_s: u64,
     pub rssi: Option<i32>,
     pub level: LevelReport,

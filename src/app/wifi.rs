@@ -100,6 +100,10 @@ pub async fn connection_task(mut controller: WifiController<'static>, stack: Sta
                     ip,
                     rssi: controller.rssi().ok(),
                 });
+                if crate::app::ota::on_trial() {
+                    // A new image confirms itself by reaching the server.
+                    crate::app::state::REPORT_NOW.signal(());
+                }
 
                 // Stay here until we drop off, are asked to reconnect, or it is
                 // time to refresh RSSI.

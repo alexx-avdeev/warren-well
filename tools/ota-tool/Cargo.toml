@@ -1,0 +1,18 @@
+[package]
+name         = "ota-tool"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.95"
+description  = "Host tool: generate the OTA signing key, sign and inspect .wwota releases"
+publish      = false
+
+# Host-only tool, kept out of the firmware workspace (see .cargo/config.toml).
+[workspace]
+
+[dependencies]
+tank-core     = { path = "../../crates/tank-core" }
+ed25519-dalek = { version = "2.1", features = ["std"] }
+sha2          = "0.10.9"
+getrandom     = "0.2"
+base64        = "0.22"
+heapless      = "0.9.3"
