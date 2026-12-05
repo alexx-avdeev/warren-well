@@ -2,7 +2,7 @@
 
 Status: **agreed design; phases 0–3 implemented with a simulated sensor** (2026-10-23, rev 4). See `README.md` for the current status table, API and BLE service.
 
-Decisions so far: A02YYUW ultrasonic sensor; square tank with closed lid (volume is
+Decisions so far: PWM trigger/echo ultrasonic module (originally planned: A02YYUW, see §1); square tank with closed lid (volume is
 linear in depth); 12 V lithium battery + solar panel at the tank; WiFi available and
 the Rails server is on the **same LAN**; thresholds 25 % low / 10 % critical; more
 sensors will be added to the board later.
@@ -16,28 +16,40 @@ sensors will be added to the board later.
 | Flash / RAM | 16 MB / 512 KB SRAM + 16 KB LP RAM |
 | Dev connection | native USB-Serial-JTAG, `/dev/ttyACM0` |
 | Base MAC | f0:f5:bd:0b:ec:e4 (used as device ID) |
-| Sensor | DFRobot **A02YYUW** waterproof ultrasonic (SKU SEN0311) |
+| Sensor | GODIYMODULES PWM ultrasonic module PWM-DC5VULT-001 (trigger/echo); originally planned DFRobot A02YYUW (UART) |
 
-### A02YYUW facts that drive the design
+### Sensor facts that drive the design
 
-| Parameter | Value |
-|---|---|
-| Supply | 3.3–5 V, ≤5 mA standby, ≤8 mA average |
-| Range | 3–450 cm, **3 cm blind zone** |
-| Beam | 60° |
-| Protection | IP67, -15…60 °C |
-| Output | UART TTL 9600 8N1, 4-byte frame |
-| Frame | `0xFF, DATA_H, DATA_L, SUM`; distance = `DATA_H*256 + DATA_L` **mm**; `SUM = (0xFF + H + L) & 0xFF` |
-| RX pin high/floating | *processed* (filtered) value, response 100–300 ms |
-| RX pin low | *real-time* value, response 100 ms |
-| Pins | VCC, GND, RX (mode select), TX (data). Wire colours vary by batch; trust the labels on the connector. |
+The design was first written for the DFRobot A02YYUW (UART). The module
+actually fitted is a different part: a GODIYMODULES "PWM DC5V Ultrasonic
+ranging Sensor" (PWM-DC5VULT-001) with a trigger/echo interface. Its listing
+is the only primary source; everything marked *reference* comes from the
+closest documented relatives (DYP-ME007YY V2.0 PWM variant, DYP A02YYMW)
+and is **unverified on this unit**.
+
+| Parameter | Value | Source |
+|---|---|---|
+| Supply | 5 V DC, ≤15 mA average | listing |
+| Range | 3–420 cm, **3 cm blind zone** | listing |
+| Output | PWM, fixed at the factory (no UART on this variant) | listing; reference sheets say output modes cannot coexist |
+| Pins | VCC, GND, trigger input ("RX" on DYP), echo output ("TX" on DYP); four wires, colours **not documented** | listing (count only) |
+| Trigger | a falling edge on the trigger input starts one measurement; ≥60–70 ms between triggers; idle level differs between the two reference sheets | reference |
+| Echo | one high pulse, distance cm ≈ width µs / 58 (DYP) or / 57.5 (A02YYMW); no target → fixed ≈35 ms pulse | reference |
+| Beam, protection | not stated | — |
 
 Design consequences:
 
-* **Power the sensor from 3V3**, not 5 V, so its TX idles at a level the C6
-  GPIO tolerates without a divider.
-* **Tie sensor RX high** (to 3V3 or leave floating) for the processed mode.
-  We may drive it from a GPIO later to switch modes, but there is no need yet.
+* **Power from 3V3 for now.** The listing says 5 V; 3V3 is out of spec and
+  untested, chosen so the echo output can never exceed what a C6 GPIO
+  tolerates. C6 GPIOs are 3.3 V only and **not 5 V tolerant**: if the module
+  is moved to 5 V, the echo line needs a level shifter or divider first.
+* **The trigger must be a GPIO output.** Tied to 3V3 it never sees a
+  falling edge and the module never measures. The firmware idles it high and
+  pulses it low (one falling edge per cycle under either reference sheet).
+* **Timing in firmware, maths in `tank-core`.** The firmware captures the echo
+  edges with the 1 MHz system timer; conversion, range checks and the
+  stuck/no-echo/no-target classification are pure functions with host tests
+  (`crates/tank-core/src/level/pwm_echo.rs`).
 * **Mounting:** the probe must sit ≥ 5 cm above the *maximum* water level
   (3 cm blind zone + margin). Full tank therefore reads ≈50 mm, not 0.
 * **Beam width:** 60° in a narrow tank means wall echoes. If the tank is
@@ -49,7 +61,7 @@ Design consequences:
   30 °C seasonal swing that is ~2.5 cm. Acceptable for "is there enough
   water", fixable later with a DS18B20 if you want litres to the cm.
 * **Condensation** on the probe face in a closed tank can blank readings;
-  the firmware must treat "no valid frame" as a distinct state, not as empty.
+  the firmware must treat "no valid reading" as a distinct state, not as empty.
 
 ### Power: 12 V lithium + solar
 
@@ -127,7 +139,10 @@ src/
     battery.rs     ADC divider → volts (phase 2)
     ds18b20.rs     (later) 1-Wire temperature, also speed-of-sound correction
   level/
-    a02yyuw.rs     async UART frame parser: sync on 0xFF, verify SUM, mm or
+    pwm_echo.rs    trigger/echo pulse decoder: width → mm, or
+                   Error::{NoEcho, EchoStuckHigh, PulseTimeout, NoTarget,
+                   BlindZone, OutOfRange} (firmware does the GPIO timing)
+    a02yyuw.rs     UART frame parser for the A02YYUW (kept, not wired in): mm or
                    Error::{Checksum, Timeout, BlindZone, OutOfRange}
     filter.rs      sliding median of N (odd, e.g. 7) + outlier rejection
                    + "no valid frame for 10 s" → SensorFault state
@@ -295,12 +310,19 @@ already covers the "no WiFi yet" case.
 
 ## 7. Wiring
 
-| A02YYUW | ESP32-C6 devkit | Note |
+| PWM module signal | ESP32-C6 devkit | Note |
 |---|---|---|
-| VCC | 3V3 | not 5 V, see §1 |
+| VCC | 3V3 | out of spec (listing: 5 V), untested; see §1 |
 | GND | GND | |
-| TX | GPIO4 (UART1 RX) | any GPIO works via the matrix; avoid strapping pins 8, 9, 15 and USB pins 12, 13 |
-| RX | 3V3 (or GPIO5 if we want to switch modes) | processed mode |
+| trigger input | GPIO5 (output, idles high) | must be a GPIO, not tied to 3V3 |
+| echo output | GPIO4 (input, pull-down) | level-shift first if the module ever runs on 5 V |
+
+Signal roles only: wire colours for this part are undocumented, so identify
+trigger and echo from labels or with a meter. GPIO4 and GPIO5 are ESP32-C6
+strapping pins (MTMS / MTDI, JTAG source select). That only matters when the
+JTAG-select eFuse is set, which it is not by default, so they are usable as
+ordinary GPIOs here; if that eFuse is ever burned, move the sensor. Still
+avoid strapping pins 8, 9 (BOOT button), 15 and the USB pins 12, 13.
 
 | Other | ESP32-C6 devkit | Note |
 |---|---|---|
@@ -310,8 +332,8 @@ already covers the "no WiFi yet" case.
 | Provisioning button | GPIO9 (BOOT button on most devkits) | hold to enable BLE |
 
 Bring the I2C and 1-Wire pins out to a header now so adding sensors later is
-plug-in, not re-wiring. Sensor cable can be extended a few metres at 9600
-baud without trouble.
+plug-in, not re-wiring. The echo pulse is timed on a GPIO, so keep the sensor
+cable short until extended runs have been tried on the real module.
 
 ### Mechanical (closed lid)
 
@@ -387,7 +409,7 @@ Still open (none block phase 1):
 | Phase | Deliverable | Verifies |
 |---|---|---|
 | 0 ✅ | Template builds, flashes, logs over USB | toolchain |
-| 1 ◐ | `level` module: UART parser, median filter, mm/%/litres in the log — done against a **simulator**; real-sensor run pending delivery | sensor wiring, mounting, noise |
+| 1 ◐ | `level` module: PWM echo decoder, median filter, mm/%/litres in the log — done against a **simulator**; PWM-module driver written, real-sensor run pending | sensor wiring, mounting, noise |
 | 2 ◐ | WiFi STA ✅, state machine + events ✅, reporter builds the JSON ✅ but **logs instead of POSTing**; config-from-reply, offline queue, battery ADC pending | transport, auth, alerts, power draw measured |
 | 3 ✅ | BLE provisioning service with calibrate commands; local web UI (no pairing / no HTTP auth yet) | management |
 | 4 | OTA partitions + update flow | field maintainability |

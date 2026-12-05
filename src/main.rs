@@ -106,12 +106,18 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(app::level_task::level_task(rng.random()).unwrap());
     #[cfg(not(feature = "sim-sensor"))]
     {
-        use esp_hal::uart::{Config as UartConfig, UartRx};
-        let rx = UartRx::new(peripherals.UART1, UartConfig::default().with_baudrate(9600))
-            .expect("uart1")
-            .with_rx(peripherals.GPIO4)
-            .into_async();
-        spawner.spawn(app::level_task::level_task(rx).unwrap());
+        // PWM ultrasonic module: GPIO5 drives the module's trigger input, GPIO4
+        // reads its echo output (signal roles; see README "Wiring"). Both are
+        // strapping pins (MTDI / MTMS, JTAG source select), which only matters
+        // when the JTAG-select eFuse is set; it is not by default. The echo
+        // input has a pull-down so an unconnected line reads "no echo", not noise.
+        // Keep in step with `level_task::{TRIGGER_GPIO, ECHO_GPIO}`.
+        use esp_hal::gpio::{Level, Output, OutputConfig};
+        use tank_core::level::pwm_echo::TRIGGER_IDLE_HIGH;
+        let idle = if TRIGGER_IDLE_HIGH { Level::High } else { Level::Low };
+        let trigger = Output::new(peripherals.GPIO5, idle, OutputConfig::default());
+        let echo = Input::new(peripherals.GPIO4, InputConfig::default().with_pull(Pull::Down));
+        spawner.spawn(app::level_task::level_task(trigger, echo).unwrap());
     }
 
     // BLE is discoverable for a few minutes after every boot.
