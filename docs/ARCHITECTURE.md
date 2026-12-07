@@ -39,10 +39,12 @@ and is **unverified on this unit**.
 
 Design consequences:
 
-* **Power from 3V3 for now.** The listing says 5 V; 3V3 is out of spec and
-  untested, chosen so the echo output can never exceed what a C6 GPIO
-  tolerates. C6 GPIOs are 3.3 V only and **not 5 V tolerant**: if the module
-  is moved to 5 V, the echo line needs a level shifter or divider first.
+* **Power from 5 V, echo level-shifted.** The listing says 5 V (the first
+  try ran it on 3V3, out of spec). C6 GPIOs are 3.3 V only and **not 5 V
+  tolerant**, and the echo level on 5 V is undocumented ("TTL level" in the
+  A02 sheet, 0–3.3 V in DYP's A25 sheet), so the echo goes through a BSS138
+  level shifter, or a 10 k / 20 k divider once it is measured at 5 V. GPIO4
+  has no internal pull; the shifter or divider sets its idle level.
 * **The trigger must be a GPIO output.** Tied to 3V3 it never sees a
   falling edge and the module never measures. The firmware idles it high and
   pulses it low (one falling edge per cycle under either reference sheet).
@@ -312,10 +314,10 @@ already covers the "no WiFi yet" case.
 
 | PWM module signal | ESP32-C6 devkit | Note |
 |---|---|---|
-| VCC | 3V3 | out of spec (listing: 5 V), untested; see §1 |
+| VCC | 5V (J1-14) | see §1 and README "Wiring" |
 | GND | GND | |
-| trigger input | GPIO5 (output, idles high) | must be a GPIO, not tied to 3V3 |
-| echo output | GPIO4 (input, pull-down) | level-shift first if the module ever runs on 5 V |
+| trigger input | GPIO5 (output, idles high) | must be a GPIO, not tied high; via BSS138 or 1 kΩ series |
+| echo output | GPIO4 (input, no pull) | via BSS138 shifter or 10 k / 20 k divider, never direct |
 
 Signal roles only: wire colours for this part are undocumented, so identify
 trigger and echo from labels or with a meter. GPIO4 and GPIO5 are ESP32-C6
