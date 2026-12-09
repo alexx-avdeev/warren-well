@@ -244,6 +244,12 @@ contract. A report looks like:
   receiving frames from the test AP (and BLE went silent). Revisit on the real
   AP with a current measurement.
 * The device does not answer ICMP ping (no ICMP socket); use HTTP to probe.
+* **WiFi TX power is raised to 15 dBm.** The driver starts at 5 dBm
+  (`set_max_tx_power` 20). At that level the board heard the AP at -57 to
+  -66 dBm but could not be heard: every join failed with
+  `AuthenticationExpired` or a handshake timeout. `WIFI_MAX_TX_POWER` in
+  `src/app/wifi.rs` sets 60 (15 dBm); the driver docs report authentication
+  failures on some hardware above roughly 65.
 * **Open issue:** after running unprovisioned (BLE + periodic WiFi scans) for
   several hours the device went silent on both serial and BLE once. Under
   investigation with a long serial capture.
