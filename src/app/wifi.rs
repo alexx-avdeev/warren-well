@@ -10,6 +10,11 @@ use log::{info, warn};
 
 use crate::app::state::{CONFIG, NET, NetStatus, WIFI_RECONNECT};
 
+/// Maximum Wi-Fi TX power in 0.25 dBm steps (60 = 15 dBm). The driver default
+/// is 20 (5 dBm); its docs report authentication failures on some hardware
+/// above roughly 65, so this stays below that.
+const WIFI_MAX_TX_POWER: i8 = 60;
+
 #[embassy_executor::task]
 pub async fn net_task(mut runner: Runner<'static, Interface>) -> ! {
     runner.run().await
@@ -82,6 +87,13 @@ pub async fn connection_task(mut controller: WifiController<'static>, stack: Sta
             warn!("wifi: set_config failed: {e:?}");
             Timer::after(Duration::from_secs(5)).await;
             continue;
+        }
+
+        // esp-radio 1.0.0-beta.1 starts with a maximum TX power of 20 (5 dBm).
+        // At that level the board hears an AP it cannot reach: joins fail with
+        // AuthenticationExpired / handshake timeouts at -57..-66 dBm RSSI.
+        if let Err(e) = controller.set_max_tx_power(WIFI_MAX_TX_POWER) {
+            warn!("wifi: max TX power not applied: {e:?}");
         }
 
         info!("wifi: connecting to '{}'", ssid);
