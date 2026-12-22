@@ -12,7 +12,14 @@
 //!   round-trip time, distance cm ≈ width µs / 58 (no temperature
 //!   compensation); no target → a fixed pulse of ≈35 ms.
 //! * DYP A02YYMW (PWM variant of the A02 family): same idea, trigger idle
-//!   high with a low pulse, period ≥70 ms, width / 57.5.
+//!   high with a low pulse, period ≥70 ms, width / 57.5. DYP's "A02 Module
+//!   Output Interface" sheet adds: the echo ("TX") is a "TTL level" high
+//!   pulse that starts T1 = 10–17 ms after the trigger edge, flat-object
+//!   width 0.18–35 ms, no target → a fixed ≈35 ms pulse; supply 3.1–5.25 V.
+//! * DYP A25 sheet: "The communication level between the module's TX and RX
+//!   pins is 3.3V" / "0V～3.3V". Neither sheet gives a VOH for the PWM echo,
+//!   so the echo level of PWM-DC5VULT-001 on a 5 V supply must be measured
+//!   (see the README "Wiring" section).
 //!
 //! Everything here is plain arithmetic on timestamps captured by the firmware
 //! so it can be unit-tested on the host. The firmware only records *when* the
@@ -39,10 +46,19 @@ pub const NO_TARGET_MIN_US: u32 = 30_000;
 pub const TRIGGER_IDLE_HIGH: bool = true;
 /// How long the trigger is held at the active (non-idle) level.
 pub const TRIGGER_PULSE_US: u32 = 100;
+/// Whether the firmware enables the ESP32-C6's internal pull-down (≈45 kΩ
+/// typical, C6 datasheet Table 5-4) on the echo GPIO. Off: on a 5 V supply
+/// the echo reaches the GPIO through a level shifter or a resistor divider,
+/// and that circuit sets the idle level. A BSS138 shifter board has a 10 kΩ
+/// pull-up to 3V3 on its low side; with the internal pull-down as well, a
+/// high would sit at only ≈2.7 V against a VIH minimum of 0.75 × 3.3 V =
+/// 2.475 V (see `wiring_levels_have_margin`).
+pub const ECHO_INTERNAL_PULL_DOWN: bool = false;
 /// Gap between consecutive triggers; the sheets ask for ≥60 / ≥70 ms.
 pub const TRIGGER_PERIOD_MS: u32 = 100;
 /// How long to wait after the trigger edge for the echo line to go high.
-/// Not documented; generous so a slow start is not mistaken for no echo.
+/// The A02 sheet gives 10–17 ms; generous so a slow start is not mistaken
+/// for no echo.
 pub const ECHO_START_TIMEOUT_US: u32 = 100_000;
 /// How long the echo line may stay high before we give up: the ≈35 ms
 /// no-target pulse plus margin.
@@ -55,7 +71,8 @@ pub enum PulseError {
     /// pull-up, or trigger/echo swapped).
     EchoStuckHigh,
     /// The echo line never went high after the trigger (no power, wrong pin,
-    /// trigger not reaching the module, or a module that does not run on 3V3).
+    /// trigger not reaching the module, a module that does not run on its
+    /// supply, or an echo level shifted/divided below the GPIO's high threshold).
     NoEcho,
     /// The echo went high but did not come back down within
     /// [`ECHO_PULSE_TIMEOUT_US`].
@@ -208,12 +225,56 @@ mod tests {
         assert_eq!(interpret(&EchoCapture::pulse(300, 35_000)), Err(PulseError::NoTarget(35_000)));
     }
 
+    /// Voltage at the echo GPIO for a high echo, in mV, through a divider
+    /// `r_top` / `r_bottom` (Ω), with an optional pull-down in parallel.
+    fn divided_mv(v_in_mv: u32, r_top: u32, r_bottom: u32, pull_down: Option<u32>) -> u32 {
+        let bottom = match pull_down {
+            Some(pd) => (r_bottom as u64 * pd as u64 / (r_bottom as u64 + pd as u64)) as u32,
+            None => r_bottom,
+        };
+        (v_in_mv as u64 * bottom as u64 / (r_top as u64 + bottom as u64)) as u32
+    }
+
+    #[test]
+    fn wiring_levels_have_margin() {
+        // ESP32-C6 datasheet Table 5-4 at VDD = 3.3 V: VIH ≥ 0.75 × VDD,
+        // absolute maximum 3.6 V; internal pull-down ≈45 kΩ typical.
+        const VIH_MIN_MV: u32 = 2475;
+        const ABS_MAX_MV: u32 = 3600;
+        const INTERNAL_PD: u32 = 45_000;
+        let pd = if ECHO_INTERNAL_PULL_DOWN { Some(INTERNAL_PD) } else { None };
+
+        // BSS138 board: low side is a 10 kΩ pull-up to 3V3 (a "divider" from
+        // 3.3 V with the pull-down as the bottom leg). Needs ≥0.5 V margin.
+        let bss138 = match pd {
+            Some(pd) => divided_mv(3300, 10_000, pd, None),
+            None => 3300,
+        };
+        assert!(bss138 >= VIH_MIN_MV + 500, "BSS138 high {bss138} mV");
+        // The same board with the pull-down on would be marginal: this is
+        // why ECHO_INTERNAL_PULL_DOWN is off.
+        assert!(divided_mv(3300, 10_000, INTERNAL_PD, None) < VIH_MIN_MV + 300);
+
+        // Documented dividers (README): 10 k / 20 k and 1 k / 2 k from a 5 V
+        // echo, with 5.25 V as the module's highest supply (A02 sheet).
+        for (top, bottom) in [(10_000, 20_000), (1_000, 2_000)] {
+            let high = divided_mv(5000, top, bottom, pd);
+            assert!(high >= VIH_MIN_MV + 500, "{top}/{bottom}: {high} mV");
+            assert!(divided_mv(5250, top, bottom, pd) <= ABS_MAX_MV);
+        }
+        // A 3.3 V echo through the same divider is below VIH: the divider is
+        // only for an echo measured at 5 V.
+        assert!(divided_mv(3300, 10_000, 20_000, pd) < VIH_MIN_MV);
+    }
+
     #[test]
     fn timing_constants_are_consistent() {
         // Trigger period respects both reference sheets (≥60 ms, ≥70 ms).
         assert!(TRIGGER_PERIOD_MS >= 70);
         // The pulse timeout covers the ≈35 ms no-target pulse.
         assert!(ECHO_PULSE_TIMEOUT_US > 35_000);
+        // The start timeout covers the A02 sheet's 10–17 ms trigger-to-echo delay.
+        assert!(ECHO_START_TIMEOUT_US > 17_000);
         // The max-range pulse is below the no-target threshold.
         assert!(mm_to_pulse_us(MAX_RANGE_MM) < NO_TARGET_MIN_US);
     }

@@ -127,14 +127,17 @@ async fn main(spawner: Spawner) -> ! {
         // PWM ultrasonic module: GPIO5 drives the module's trigger input, GPIO4
         // reads its echo output (signal roles; see README "Wiring"). Both are
         // strapping pins (MTDI / MTMS, JTAG source select), which only matters
-        // when the JTAG-select eFuse is set; it is not by default. The echo
-        // input has a pull-down so an unconnected line reads "no echo", not noise.
+        // when the JTAG-select eFuse is set; it is not by default. The module
+        // runs on 5 V, so its echo reaches GPIO4 through a level shifter or a
+        // divider, which sets the idle level; the internal pull-down would
+        // eat the shifter's high-level margin (`ECHO_INTERNAL_PULL_DOWN`).
         // Keep in step with `level_task::{TRIGGER_GPIO, ECHO_GPIO}`.
         use esp_hal::gpio::{Level, Output, OutputConfig};
-        use tank_core::level::pwm_echo::TRIGGER_IDLE_HIGH;
+        use tank_core::level::pwm_echo::{ECHO_INTERNAL_PULL_DOWN, TRIGGER_IDLE_HIGH};
         let idle = if TRIGGER_IDLE_HIGH { Level::High } else { Level::Low };
         let trigger = Output::new(peripherals.GPIO5, idle, OutputConfig::default());
-        let echo = Input::new(peripherals.GPIO4, InputConfig::default().with_pull(Pull::Down));
+        let pull = if ECHO_INTERNAL_PULL_DOWN { Pull::Down } else { Pull::None };
+        let echo = Input::new(peripherals.GPIO4, InputConfig::default().with_pull(pull));
         spawner.spawn(app::level_task::level_task(trigger, echo).unwrap());
     }
 

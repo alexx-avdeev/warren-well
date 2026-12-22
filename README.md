@@ -124,26 +124,40 @@ state machine's sensor-fault path, exactly like the old UART path did.
 The output mode of these modules is fixed at the factory (UART / PWM /
 switch variants), so do not expect it to talk UART.
 
-### Wiring (signal roles, not colours)
+### Wiring (5 V supply, echo level-shifted)
 
-| Module signal | ESP32-C6 | Note |
+The module runs on the board's **5V** pin (DevKitC-1 header J1 pin 14; on
+USB it carries VBUS after an on-board Schottky diode, so expect ≈4.6–4.9 V).
+ESP32-C6 GPIOs are 3.3 V only and **not 5 V tolerant** (absolute maximum
+3.6 V), so the echo never goes straight to GPIO4.
+
+| Module signal (DYP A02 order) | ESP32-C6 | Note |
 |---|---|---|
-| VCC | 3V3 | out of spec (listing says 5 V); 3V3 operation is **untested** |
-| GND | GND | |
-| trigger input (labelled "RX" on the DYP family) | **GPIO5** (output, idles high) | must be driven by the GPIO; tied to 3V3 it can never give the falling edge |
-| echo output (labelled "TX" on the DYP family) | **GPIO4** (input, internal pull-down) | |
+| 1 VCC | 5V (J1-14) | listing: 5 V; DYP A02 sheet: 3.1–5.25 V |
+| 2 GND | GND (J1-15) | |
+| 3 trigger input ("RX") | **GPIO5** (J1-4), output, idles high | through the BSS138 shifter, or a 1 kΩ series resistor |
+| 4 echo output ("TX") | **GPIO4** (J1-3), input, **no internal pull** | through a BSS138 shifter (any echo level), or a 10 kΩ / 20 kΩ divider (only if the echo is measured at 5 V) |
 
-Wire colours for this part are not documented anywhere we have found. Do
-**not** assume the A02YYUW colour map; identify trigger and echo from the
-connector/PCB labels or with a meter/scope before connecting them. The echo
-stays on GPIO4, which the old UART firmware used for the sensor's output,
-and the trigger takes GPIO5 next to it. Both are ESP32-C6 strapping pins
-(MTMS / MTDI, JTAG source select); that only matters when the JTAG-select
-eFuse is set, which it is not by default (see the architecture doc §7).
+The firmware no longer enables the internal pull-down on GPIO4: a BSS138
+board has a 10 kΩ pull-up on its 3.3 V side, and the ≈45 kΩ internal
+pull-down would pull a high down to ≈2.7 V, too close to the C6's 2.475 V
+VIH minimum. The shifter or divider sets the idle level instead
+(`ECHO_INTERNAL_PULL_DOWN` in `pwm_echo.rs`; the level maths is a host test).
+With a BSS138 board and the module unplugged, the echo reads high, so the
+sample fails with `EchoStuckHigh`.
 
-ESP32-C6 GPIOs are 3.3 V only and **not 5 V tolerant**. If the module is ever
-moved to a 5 V supply, its echo output must go through a level shifter (or
-divider) before it reaches GPIO4.
+The module's echo voltage on a 5 V supply is **not documented**: DYP's A02
+sheet says only "TTL level", and its A25 sheet says the TX/RX level is
+0–3.3 V. A divider made for 5 V turns a 3.3 V echo into ≈2.2 V, below VIH,
+so measure first or use the shifter. Wire colours: the DYP A02 sheet's
+connector is red VCC, black GND, yellow RX (trigger), white TX (echo). That
+is the reference family, not this part's documentation; check with a meter.
+Step-by-step wiring and meter checks are in the farm docs vault
+("Warren-well sensor 5V wiring").
+
+GPIO4 and GPIO5 are ESP32-C6 strapping pins (MTMS / MTDI, JTAG source
+select); that only matters when the JTAG-select eFuse is set, which it is
+not by default (see the architecture doc §7).
 
 BOOT button (GPIO9): press to open the BLE window.
 
